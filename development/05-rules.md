@@ -1,6 +1,8 @@
-# Controller behavior and future sequence design
+# Controller behavior and sequence design
 
 Revision 2026-10-09 • Phase 1 code supplied; Phases 2–5 implementation follows their verified interfaces
+
+The [requirements and verification phases](01-plan.md) define acceptance. The current MAIZE [controller](../labview/firmware/OptaTelemetry/Controller.h) and [permission rules](../labview/firmware/OptaTelemetry/PermissionRules.h) implement the operating logic below. The [LabVIEW project guide](../labview/README.md) records the panel, wiring and remaining field qualifications.
 
 ## Permission rules
 
@@ -27,21 +29,29 @@ Report all three. Removing OPEN does not prove CLOSED. A maintained switch left 
 
 OFF inhibits openings and requests closure through the verified close mechanism. MANUAL accepts panel requests. AUTO accepts sequence requests. Both use the same permission function. CLOSE has priority over OPEN in every mode. Mode changes cancel pending opening requests and sequences; require neutral requests and deliberate re-arm for a new run.
 
+An armed operator in MANUAL or AUTO can press PUMPDOWN with all requests at CLOSE, all opening commands off, closure checks satisfied, qualified pressure and a roughing permit. The press starts the automatic sequence and gives it valve authority while the physical mode selector stays in its current position. A refused start is not queued. Press PUMPDOWN again after correcting its prerequisites. VENT START is available in AUTO or while an automatic sequence owns the valves.
+
+A manual OPEN request during a sequence aborts it, removes every opening command and latches a conflict. The request has no opening authority. Gate closure is confirmed by the CLOSED end switches after travel. Return the manual selectors to CLOSE, acknowledge the fault, and re-arm before making another request.
+
 Final controls: MANUAL/OFF/AUTO selector, ARM/RESET, CLOSE/STOP, and sequence START buttons. Determine contact types and electrical interfaces during panel design. Initial Phase 1 needs only its three buttons.
 
 ## Fault behavior
 
 On a relevant loss of permission, cancel the sequence, inhibit openings, issue the defined closing commands, and latch a fault. Show the failed input and actual valve positions. If a gate cannot prove closed, do not vent. Pressure/display/laptop communication faults are distinguished: a lost display must not disable local checks; a lost pressure source must invalidate its permission.
 
+A known operator CLOSE/STOP request takes priority in every state. It drops opening commands in the current controller scan, cancels the sequence, and leaves the controller disarmed. The closing checks still run, and a missed close deadline or a genuine input fault still latches a fault. The offline button supplies a known operator request. The field design uses one normally closed stop contact, whose open state can represent a press or a failure of that circuit. Either inhibits openings and requires verified recovery.
+
 Position contradictions, travel timeout, poor actuation pressure, cryo warming, pump readiness loss, processor/output communication loss and brownout each need a recorded response and measured timing. Do not claim that every actuator closes merely because an electrical output goes LOW.
 
-## Pressure limits are configuration, not guesses
+## Pressure limits and evidence
 
-The Cryo-Torr family manual gives the Cryo-Torr 8 maximum crossover gas load as **150 Torr·L**. A first upper-bound calculation is `P × V ≤ allowed gas load`, with P in Torr and chamber volume V in liters. This is not a complete opening criterion: use cryopump temperature/readiness, actual gas/process conditions, pump/valve limits and a reviewed margin. Pressure differential across the gate also matters.
+Edwards rates the Cryo-Torr 8 crossover gas load at **150 Torr·L**. Divide that rating by the connected chamber volume in liters for the gas-load ceiling in Torr. Set opening pressure below that ceiling with a reviewed margin, within the gate's allowable differential, and with the pump cold, prepared, and ready for the process gas. [Edwards Cryo-Torr specifications](https://www.edwardsvacuum.com/en-us/semiconductor/our-products/cryo-torr-cryopumps)
 
-Measure chamber and connected volume; obtain the actual operating procedure and cryogenic temperature criterion. The development baseline intentionally does not assign a universal `1e-3 Torr` crossover. Turbo limits, if used later, come from the actual pump/controller/manual and plumbing.
+For the reported Varian Turbo-V 250, review the manufacturer's inlet-pressure and throughput curves against the installed cooling, backing pump and gas load. The roughing cutoff must be reachable on the installed roughing path and below the qualified Turbo entry limit. The controller also requires at-speed and backing-ready proofs. [Varian Turbo-V 250 instruction manual, technical information](https://www.idealvac.com/files/manualsII/Varian_V250_Turbo_Pump.pdf)
 
-The [configuration record](interfaces/configuration-record.json) contains unset values. It is a planning record, not a runnable controller configuration. Production firmware must refuse to arm with missing or inconsistent limits, rather than interpreting null/zero as permission.
+The Hornet supports two convection channels and an independent ion gauge. The CVG101 nominal span is **1 × 10⁻⁴ to 1,000 Torr**, with 0.1 mTorr resolution below 1 mTorr. Qualify the actual chamber channel and its usable floor. The Hornet's 100 µA range extends to **5 × 10⁻² Torr** and its 4 mA turn-off point is **1 × 10⁻³ Torr**. The proposed digital IG control uses a verified 100 µA configuration, a fresh convection reading for entry and its own lower turn-on/turn-off settings. [InstruTech CVG101 manual](https://www.instrutechinc.com/media/24/download/CVG101%20Worker%20Bee%E2%84%A2%20Convection%20Manual.pdf?v=1), [InstruTech IGM402 manual, §§5.8.2 and 5.9](https://www.instrutechinc.com/media/16/download/IGM402%20Hornet%20Hot%20Cathode_User%20Manual.pdf?v=1)
+
+The offline exercise uses **2 × 10⁻² Torr** for roughing crossover, **1 × 10⁻³ Torr** for IG start and **1 × 10⁻⁴ Torr** for Cryo entry. The [configuration record](interfaces/configuration-record.json) leaves the site settings open. The live firmware requires measured or qualified values and verified hardware before arming.
 
 ## Phase 5 state machine
 
@@ -51,25 +61,32 @@ stateDiagram-v2
     Disarmed --> Armed: Neutral requests and re-arm
     Armed --> Roughing: Pumpdown start and permissions
     Roughing --> Isolating: Crossover reached
-    Isolating --> HighVacuum: Rough closed and cryo ready
-    HighVacuum --> VentPreparation: Vent sequence requested
+    Isolating --> TurboPumping: Rough closed and Turbo pressure, speed and backing permits
+    TurboPumping --> IsolatingTurbo: Turbo open, Cryo ready and Cryo entry pressure qualified
+    IsolatingTurbo --> CryoPumping: Turbo closed and Cryo permissions still valid
+    TurboPumping --> VentPreparation: Vent sequence requested
+    CryoPumping --> VentPreparation: Vent sequence requested
     Armed --> VentPreparation: Vent sequence requested
     VentPreparation --> Venting: Pump paths closed and filaments off
     Venting --> Armed: Vent complete and vent closed
     Roughing --> Fault: Timeout or permission loss
     Isolating --> Fault: Timeout or bad proof
-    HighVacuum --> Fault: Permission loss
+    TurboPumping --> Fault: Permission loss or takeover deadline
+    IsolatingTurbo --> Fault: Failed closure or crossover deadline
+    CryoPumping --> Fault: Permission loss
     VentPreparation --> Fault: Timeout or bad proof
     Venting --> Fault: Permission loss
     Armed --> Fault: Conflicting requests
     Fault --> Disarmed: Requests neutral and fault acknowledged
 ```
 
-This diagram is the intended sequence design, not an implemented feature of the supplied LED sketch. OFF/CLOSE cancels every state, requests the qualified closing action and returns to Disarmed after position checks; a closure failure remains Fault.
+The diagram shows the active sequence stages. OFF and CLOSE/STOP can interrupt every stage. Opening commands drop immediately, and closure proof follows the actual actuator response. A closure failure latches Fault.
 
 ### Pumpdown
 
-Close vent and prove it closed → verify roughing readiness → open roughing → monitor pressure and timeout → at reviewed crossover, close roughing and prove closure → verify cryo cold/ready and pressure → open cryo → monitor status continuously. This initial sequence uses cryo, not a speculative turbo configuration.
+Check Let-up closed, verify roughing readiness and open Roughing. At crossover close Roughing and complete its closure check. Open Turbo after the pressure, at-speed and backing permits pass. Once Turbo is open, the cold-ready Cryo and its qualified entry pressure allow the controller to command Turbo closed. Open Cryo only after Turbo physically proves CLOSED and the Cryo permits still pass. The controller supervises Cryo as the sole chamber pump path in the final stage. Pump motors and the cryogenic compressor use their existing controllers.
+
+During high vacuum the IG starts automatically once the chamber CG reads within its configured start limit. The IG button can turn the filament off for the current cycle or request it on using the same interlocks. After ON feedback arrives, qualified IG pressure can supply the Cryo crossover. Vent, STOP, pressure loss and control faults remove the IG enable. Venting requires independent filament-OFF permission and, when the Hornet enable is commissioned, fresh Hornet OFF feedback.
 
 ### Vent
 

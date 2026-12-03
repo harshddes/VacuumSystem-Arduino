@@ -5,8 +5,8 @@
 namespace installation {
 constexpr bool autoPathQualified = true;
 constexpr uint32_t travelOpenMs = 8000, travelCloseMs = 8000;
-constexpr uint32_t pressureDwellMs = 500, roughdownMs = 60000, ventMs = 60000;
-constexpr float cryoEnterTorr = 1, cryoTripTorr = 2;
+constexpr uint32_t pressureDwellMs = 500, roughdownMs = 60000, turboToCryoMs = 60000, ventMs = 60000;
+constexpr float cryoEnterTorr = 0.1f, cryoTripTorr = 0.2f;
 constexpr float turboEnterTorr = 1, turboTripTorr = 2;
 constexpr float roughCrossoverTorr = 0.8f, ventCompleteTorr = 10;
 constexpr uint16_t allowedPumpMasks = (1u << 1) | (1u << 4) | (1u << 8);

@@ -8,6 +8,8 @@
 #include <mbed.h>
 #include <UDPSocket.h>
 #include "Controller.h"
+#include "Hornet.h"
+#include "IonGauge.h"
 using namespace Opta;
 using namespace maize;
 constexpr uint16_t port=44820;
@@ -16,23 +18,26 @@ UDPSocket udp;
 bool udpBound;
 uint32_t lastBind;
 maize::Controller control;
+IonGauge ion;
 Snapshot field;
-uint32_t sequence,sampled,gaugeStarted,gaugeReceived;
+uint32_t sequence,sampled,gaugeStarted,igStatusReceived;
 uint32_t rawBits,stableBits,validBits;
 uint32_t changedAt[24];
 uint32_t previousAvailable=0;
 uint8_t rx[10],rxLength;
-bool waiting,gaugeOK,released;
-float gaugeValue;
-uint8_t checksum(const uint8_t *p) {
-  uint8_t crc = 0xff;
-  for (unsigned i = 0; i < 8; ++i) {
-    crc ^= p[i];
-    for (unsigned bit = 0; bit < 8; ++bit)
-      crc = (crc & 0x80) ? (crc << 1) ^ 0x1d : crc << 1;
+bool waiting,released,igInputPrimed,oldIgButton;
+IgFeedback igFeedback=IgUnknown;
+unsigned gaugeIndex=0, chamberSource=0;
+constexpr uint8_t gaugeReads[]={hornet::readCg1,hornet::readCg2,hornet::readIg,hornet::readStatus};
+struct GaugeReading {
+  float torr=0;
+  uint32_t received=0;
+  hornet::ReadingState state=hornet::Unavailable;
+  bool usable(uint32_t now,uint32_t maxAge) const {
+    return maxAge && state==hornet::Pressure && now-received<=maxAge;
   }
-  return crc;
-}
+};
+GaugeReading gauges[3];
 
 void updateGauge(uint32_t now) {
   if (!cfg::hornetReadEnabled) return;
@@ -43,21 +48,25 @@ void updateGauge(uint32_t now) {
   }
   if (waiting && now - gaugeStarted >= 180) {
     waiting = false;
-    gaugeOK = rxLength == 9 && rx[0] == 0x2a && rx[1] == 1 &&
-              rx[2] == 3 && rx[3] == 0 && rx[8] == checksum(rx);
-    if (gaugeOK) {
-      // Bench capture 2A 01 03 00 7F 2D 48 44 23, little-endian binary32.
-      memcpy(&gaugeValue, rx + 4, sizeof(gaugeValue));
-      gaugeOK = isfinite(gaugeValue) && gaugeValue > 0 && gaugeValue < 9.0e9f &&
-                (!cfg::hornetTorrVerified || fabsf(gaugeValue - 1100.0f) > 1.0f);
-      if (gaugeOK) gaugeReceived = now;
+    const auto code=gaugeReads[gaugeIndex];
+    if (code==hornet::readStatus) {
+      igFeedback=IgUnknown;
+      if (hornet::validReply(rx,rxLength,cfg::hornetAddress,code) && rx[3]<=1)
+        igFeedback=rx[3] ? IgProvenOn : IgProvenOff;
+      igStatusReceived=now;
+    } else {
+      auto& gauge=gauges[gaugeIndex];
+      gauge.state=hornet::decodePressure(rx,rxLength,cfg::hornetAddress,code,gauge.torr);
+      gauge.received=now;
     }
+    gaugeIndex=(gaugeIndex+1)%4;
   }
-  if (!waiting && now - gaugeStarted >= 1000) {
-    const uint8_t query[] = {0x21, 1, 3, 0, 0, 0, 0, 0, 0xf1}; // READ CG1 only
+  if (!waiting && now - gaugeStarted >= 200) {
+    uint8_t query[9];
+    unsigned size=hornet::query(query,cfg::hornetAddress,gaugeReads[gaugeIndex]);
     RS485.noReceive();
     RS485.beginTransmission();
-    RS485.write(query, sizeof(query));
+    RS485.write(query,size);
     RS485.endTransmission();
     RS485.receive();
     rxLength = 0;
@@ -66,6 +75,16 @@ void updateGauge(uint32_t now) {
   }
 }
 
+constexpr uint32_t gaugeDisplayAgeMs=1600; // Twice the nominal four-query rotation.
+IgFeedback currentIgFeedback(uint32_t now,uint32_t maxAge) {
+  return maxAge && now-igStatusReceived<=maxAge ? igFeedback : IgUnknown;
+}
+
+bool igInterfaceQualified() {
+  return cfg::hornetIgControlVerified && cfg::igStartTorr>=cfg::chamberCgFloorTorr &&
+    cfg::igStartTorr>0 && cfg::igStopTorr>cfg::igStartTorr && cfg::igStopTorr<=hornet::igMaxTorr &&
+    cfg::igStartTimeoutMs>=8000;
+}
 
 bool assigned(int n) { return n && abs(n)<=24; }
 bool known(int n) { return assigned(n) && (validBits & (1UL<<(abs(n)-1))); }
@@ -88,6 +107,8 @@ bool qualifiedInstallation() {
     if(allocated&bit) return false;
     allocated|=bit;
   }
+  if(cfg::hornetIgControlVerified && (!assigned(cfg::igToggle) ||
+      (allocated&(1UL<<(abs(cfg::igToggle)-1))) || !igInterfaceQualified())) return false;
   uint8_t outputs=0;
   for(int n:cfg::openRelay) {
     if(n<1 || n>4 || (outputs&(1u<<(n-1)))) return false;
@@ -98,7 +119,13 @@ bool qualifiedInstallation() {
     cfg::pressureDwellMs && cfg::cryoEnterTorr>0 && cfg::cryoTripTorr>=cfg::cryoEnterTorr &&
     cfg::turboEnterTorr>0 && cfg::turboTripTorr>=cfg::turboEnterTorr && cfg::allowedPumpMasks &&
     cfg::hornetReadEnabled && cfg::hornetTorrVerified && cfg::chamberGaugeQualified &&
-    (!cfg::autoPathQualified || (cfg::roughdownMs && cfg::ventMs && cfg::roughCrossoverTorr>0 && cfg::ventCompleteTorr>cfg::roughCrossoverTorr));
+    cfg::chamberCgChannel>=1 && cfg::chamberCgChannel<=2 && cfg::chamberCgFloorTorr>0 &&
+    (cfg::cryoEnterTorr>cfg::chamberCgFloorTorr || (cfg::hornetIgPressureQualified && igInterfaceQualified())) &&
+    (!cfg::autoPathQualified || (cfg::roughdownMs && cfg::turboToCryoMs && cfg::ventMs &&
+      cfg::roughCrossoverTorr>0 && cfg::roughCrossoverTorr<cfg::turboEnterTorr &&
+      cfg::cryoEnterTorr<cfg::roughCrossoverTorr && cfg::ventCompleteTorr>cfg::roughCrossoverTorr &&
+      (cfg::allowedPumpMasks&(1u<<Rough)) && (cfg::allowedPumpMasks&(1u<<Turbo)) &&
+      (cfg::allowedPumpMasks&(1u<<Cryo))));
 }
 void readContacts(uint32_t now) {
   uint32_t bits=0, available=255;
@@ -151,11 +178,12 @@ bool writeModule(unsigned index,uint8_t type,uint8_t bits,uint8_t assignedOutput
 bool writeAuxiliary() {
   if(cfg::faultLampWiringVerified)
     writeModule(0,EXPANSION_OPTA_DIGITAL_STS,control.latch?1:0,1);
-  uint8_t installed=(cfg::buzzerWiringVerified?1:0)|(cfg::filamentOffInterfaceQualified?2:0);
-  if(!released || !installed) return true;
+  uint8_t installed=(cfg::buzzerWiringVerified?1:0)|(cfg::filamentOffInterfaceQualified?2:0)|
+    (cfg::hornetIgControlVerified?4:0);
+  if(!installed || (!released && !cfg::hornetIgControlVerified)) return true;
   bool requestOff=control.stage==VentPreparation || control.stage==Venting ||
       (field.mode==Manual && (field.selectors&Vent));
-  uint8_t bits=(control.latch && !control.silenced?1:0)|(requestOff?2:0);
+  uint8_t bits=released ? ((control.latch && !control.silenced?1:0)|(requestOff?2:0)|(ion.command?4:0)) : 0;
   return writeModule(1,EXPANSION_OPTA_DIGITAL_MEC,bits,installed);
 }
 void scan(uint32_t now) {
@@ -172,18 +200,48 @@ void scan(uint32_t now) {
   s.positions|=gate(cfg::cryoClosed,cfg::cryoOpen)<<6;
   s.mode=known(cfg::manual)&&known(cfg::automatic)?Mode(active(cfg::manual)+2*active(cfg::automatic)):Invalid;
   s.arm=active(cfg::arm); s.pump=active(cfg::pumpStart); s.vent=active(cfg::ventStart);
+  const auto feedback=currentIgFeedback(now,cfg::pressureMaxAgeMs);
+  const bool filamentsOff=healthy(cfg::filamentOff) &&
+    (!cfg::hornetIgControlVerified || feedback==IgProvenOff);
   s.basic=(healthy(cfg::stopHealthy)?1:0)|(healthy(cfg::air)?2:0)|(healthy(cfg::lab)?4:0)|
-    (healthy(cfg::inhibitFeedback)?8:0)|(s.validPanel?16:0)|(healthy(cfg::filamentOff)?64:0)|
+    (healthy(cfg::inhibitFeedback)?8:0)|(s.validPanel?16:0)|(filamentsOff?64:0)|
     (healthy(cfg::roughReady)?128:0)|(healthy(cfg::cryoReady)?256:0)|(healthy(cfg::turboAtSpeed)?512:0)|
     (healthy(cfg::backingReady)?1024:0);
   s.roughClosure=(s.positions&3)==1 && control.closedOutput(0,now);
   s.ventClosure=(s.positions&12)==4 && control.closedOutput(1,now);
   s.processSafe=healthy(cfg::ventProcessSafe);
-  s.torr=gaugeValue;
-  s.pressureValid=gaugeOK && cfg::chamberGaugeQualified && cfg::hornetTorrVerified &&
-    now-gaugeReceived<=cfg::pressureMaxAgeMs && cfg::pressureMaxAgeMs;
+  chamberSource=0;
+  const unsigned cg=cfg::chamberCgChannel;
+  float cgTorr=0;
+  if(cfg::hornetTorrVerified && cfg::chamberGaugeQualified && cg>=1 && cg<=2) {
+    const auto& convection=gauges[cg-1];
+    if(convection.usable(now,cfg::pressureMaxAgeMs)) {
+      // Treat a finite below-range measurement as the qualified bound, never as its raw value.
+      cgTorr=convection.torr>=cfg::chamberCgFloorTorr ? convection.torr : cfg::chamberCgFloorTorr;
+      chamberSource=cg;
+      s.torr=cgTorr;
+    }
+    // Above the qualified overlap, retain the higher pressure if the gauges disagree.
+    const auto& ig=gauges[2];
+    if(feedback==IgProvenOn && cfg::hornetIgPressureQualified && ig.usable(now,cfg::pressureMaxAgeMs) &&
+       (cgTorr<=cfg::igStartTorr || ig.torr>=cgTorr)) {
+      chamberSource=3;
+      s.torr=ig.torr>=hornet::igMinTorr ? ig.torr : hornet::igMinTorr;
+    }
+  }
+  s.pressureValid=chamberSource!=0;
   if(!auxiliaryHealthy) s.basic &= ~16u;
   control.tick(s,released);
+  const bool igInputKnown=known(cfg::igToggle);
+  const bool igButton=igInputKnown && active(cfg::igToggle);
+  const bool igPressed=igInputPrimed && igButton && !oldIgButton;
+  igInputPrimed=igInputKnown;
+  oldIgButton=igButton;
+  const bool igPermitted=released && control.armed() && s.ventClosure && !s.vent && !(s.selectors&Vent) &&
+    !control.ventSequence() && !(control.command&Vent);
+  ion.tick(now,igInterfaceQualified() && igInputKnown,igPermitted,control.highVacuumSequence(),igPressed,
+           cgTorr>0 && cgTorr<=cfg::igStartTorr,s.pressureValid && s.torr<cfg::igStopTorr,
+           feedback,cfg::igStartTimeoutMs);
   if(released) for(int i=0;i<4;i++) digitalWrite(relayPins[cfg::openRelay[i]-1],(control.command&(1u<<i))?HIGH:LOW);
   field=s;
   auxiliaryHealthy=writeAuxiliary();
@@ -191,10 +249,23 @@ void scan(uint32_t now) {
     control.d.status&=~16u;
     control.d.alarms|=16;
     control.latch|=16; control.enter(Fault,now); control.setCommand(0,now);
+    ion.command=ion.provedOn=false;
     for(int p:relayPins) digitalWrite(p,LOW);
   }
   sampled=now; ++sequence;
 }
+
+const char* gaugeText(unsigned index,uint32_t now,char (&value)[24]) {
+  const auto& g=gauges[index];
+  if(!cfg::hornetTorrVerified || now-g.received>gaugeDisplayAgeMs) return "-";
+  if(g.state==hornet::NoSensor) return "NC";
+  if(g.state!=hornet::Pressure) return "-";
+  float floor=index==2 ? hornet::igMinTorr : index+1==cfg::chamberCgChannel ? cfg::chamberCgFloorTorr : 0;
+  if(g.torr<floor) snprintf(value,sizeof value,"<%.7g",(double)floor);
+  else snprintf(value,sizeof value,"%.7g",(double)g.torr);
+  return value;
+}
+
 void reply() {
   // Neither cable loss nor a blocked display client can delay the local control scan.
   if(Ethernet.linkStatus()!=LinkON) {
@@ -212,21 +283,42 @@ void reply() {
   SocketAddress peer;
   char req[20];
   int size=udp.recvfrom(&peer,req,sizeof(req));
-  if(size!=18 || memcmp(req,"MAIZE3 R ",9) || req[17]!='\n') return;
+  if(size!=18 || req[17]!='\n') return;
+  const bool extended=memcmp(req,"MAIZE4 R ",9)==0;
+  if(!extended && memcmp(req,"MAIZE3 R ",9)) return;
   for(int i=9;i<17;i++) if(!isxdigit((unsigned char)req[i])) return;
   req[17]=0;
+  const auto now=millis();
   char pressure[32]="-";
-  // Pressure shown only while this physical source is current.
-  if(gaugeOK && cfg::hornetTorrVerified && cfg::pressureMaxAgeMs &&
-     millis()-gaugeReceived<=cfg::pressureMaxAgeMs) snprintf(pressure,sizeof pressure,"%.8g",(double)gaugeValue);
+  uint32_t pressureAge=0;
+  if(extended && field.pressureValid) {
+    snprintf(pressure,sizeof pressure,"%.8g",(double)field.torr);
+    pressureAge=now-gauges[chamberSource-1].received;
+  } else if(!extended && cfg::hornetTorrVerified && gauges[0].usable(now,cfg::pressureMaxAgeMs)) {
+    snprintf(pressure,sizeof pressure,"%.8g",(double)gauges[0].torr);
+    pressureAge=now-gauges[0].received;
+  }
   unsigned selKnown=0; for(int i=0;i<4;i++) if(known(cfg::selector[i])) selKnown|=1u<<i;
   char packet[256];
   const Decision &d=control.d;
-  snprintf(packet,sizeof packet,"MAIZE3,%s,%lu,%lu,%u,%u,%u,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%u,%s,%lu,%u",
-    req,(unsigned long)sequence,(unsigned long)sampled,(unsigned)field.mode,(unsigned)control.stage,
+  const auto stage=!extended && control.stage>Fault ? HighVacuum : control.stage;
+  int count=snprintf(packet,sizeof packet,"MAIZE%c,%s,%lu,%lu,%u,%u,%u,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%u,%s,%lu,%u",
+    extended?'4':'3',req,(unsigned long)sequence,(unsigned long)sampled,(unsigned)field.mode,(unsigned)stage,
     field.selectors,(unsigned long)field.positions,(unsigned long)d.attempt,(unsigned long)d.status,
-    (unsigned long)d.site,(unsigned long)d.events,(unsigned long)d.alarms,(unsigned long)control.latch,control.command,pressure,(unsigned long)(gaugeOK?millis()-gaugeReceived:0),selKnown);
-  udp.sendto(peer,packet,strlen(packet));
+    (unsigned long)d.site,(unsigned long)d.events,(unsigned long)d.alarms,(unsigned long)control.latch,control.command,
+    pressure,(unsigned long)pressureAge,selKnown);
+  if(count<0 || size_t(count)>=sizeof packet) return;
+  if(extended) {
+    char cg1[24],cg2[24],ig[24];
+    auto feedback=currentIgFeedback(now,gaugeDisplayAgeMs);
+    unsigned state=igInterfaceQualified() && released ? ion.state(feedback) : feedback==IgProvenOn ? IgOn : feedback==IgProvenOff ? IgOff : IgUnavailable;
+    int suffix=snprintf(packet+count,sizeof packet-count,",%s,%s,%s,%u,%u,%u",
+      gaugeText(0,now,cg1),gaugeText(1,now,cg2),feedback==IgProvenOn ? gaugeText(2,now,ig) : "-",
+      (unsigned)feedback,chamberSource,state);
+    if(suffix<0 || size_t(suffix)>=sizeof packet-count) return;
+    count+=suffix;
+  }
+  udp.sendto(peer,packet,count);
 }
 void setup() {
   released=qualifiedInstallation();

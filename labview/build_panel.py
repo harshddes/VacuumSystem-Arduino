@@ -22,13 +22,9 @@ PANEL_BUTTONS = {
     "Pumpdown": ("00F5F6F7", "00B1C3D0"),
     "Vent Start": ("00EDC548", "00AC8219"),
     "Close / Stop": ("00CC5156", "00892731"),
+    "IG On / Off": ("00DFE9ED", "008BABBB"),
 }
-OFFLINE_LAMP_COLORS = """color=0x696F71;
-if(shift<4 && state==2) color=0x477895;
-if(shift>=4 && state==1) color=0x389772;
-if(shift>=4 && state==2) color=0xD7A044;
-if(state==3) color=0xBD4247;"""
-LIVE_LAMP_COLORS = """color=0x696F71;
+LAMP_COLORS = """color=0x696F71;
 if(state==1) color=0x129747;
 if(state==2) color=0xD32430;"""
 FAULTS = [
@@ -36,9 +32,10 @@ FAULTS = [
     "Cryopump not ready", "Turbo not at speed", "Turbo backing lost", "Filament ON",
     "Lab enable lost", "Coil-feed inhibit", "Vent process inhibit", "Turbo gate stuck",
     "Cryo gate stuck", "Turbo feedback conflict", "Cryo feedback conflict", "Panel inputs lost",
+    "CG1 disconnected", "CG2 disconnected", "IG fails to start",
 ]
 ALARMS = [
-    "CLOSE / STOP circuit open or unavailable.",
+    "CLOSE / STOP input active or circuit unavailable.",
     "Actuator air permission missing.",
     "Lab opening enable missing.",
     "Independent coil-feed interlock unavailable.",
@@ -48,7 +45,7 @@ ALARMS = [
     "Turbo gate reports conflicting end positions.",
     "Cryo gate position unknown outside permitted travel.",
     "Turbo gate position unknown outside permitted travel.",
-    "Return all four manual selectors to CLOSE before AUTO.",
+    "Manual OPEN prohibited during AUTO. Return all selectors to CLOSE.",
     "Sequence start conflict or start in wrong mode.",
     "Installation unreleased. Opening outputs inhibited.",
     "Let-up and pump OPEN requested together.",
@@ -149,10 +146,9 @@ def lamp(offline=False):
     shift=d.value("Bit offset",U32,0,1)
     selectors=d.value("Physical selectors",U32,0,2)
     known=d.value("Selector quality",U32,0,3)
-    colors=OFFLINE_LAMP_COLORS if offline else LIVE_LAMP_COLORS
     code="""uInt32 color, state, lever;
 state=(pos >> shift) & 3;
-"""+colors+"""
+"""+LAMP_COLORS+"""
 lever=0;
 if((known >> (shift/2)) & 1) {
   lever=1+((selectors >> (shift/2)) & 1);
@@ -184,8 +180,14 @@ if((known >> (shift/2)) & 1) {
             arr=d.node("Build Array",[("element",bounds(box)) for box in boxes],"appended array")
             r=d.node("Index Array",[("array",arr),("index",lever)],"element")
             pic=oval(pic,r,d.value("Toggle",U32,col))
-    labels=d.node("Build Array",[("element",d.string(k)) for k in ("UNKNOWN","CLOSED","OPEN","CONFLICT")],"appended array")
-    word=d.node("Index Array",[("array",labels),("index",state)],"element")
+    def position_word(labels):
+        wires=[("element",d.string(label)) for label in labels]
+        words=d.node("Build Array",wires,"appended array")
+        return d.node("Index Array",[("array",words),("index",state)],"element")
+    word=position_word(("UNKNOWN","CLOSED","OPEN","CONFLICT"))
+    command_word=position_word(("UNKNOWN","CLOSE CMD","OPEN CMD","CONFLICT"))
+    unsensed=d.node("Less?",[("x",shift),("y",d.value("Gate position offset",U32,4))],"x < y?")
+    word=d.select(unsensed,command_word,word)
     pt=d.value("Text origin","cluster{int16.x,int16.y}",f"[{116-offset},18]")
     pic=d.node("Draw Text at Point.vi",[("picture",pic),("origin",pt),("text",word)],"new picture","Call")
     d.indicator("Lamp","picture",pic,15)
@@ -193,14 +195,15 @@ if((known >> (shift/2)) & 1) {
 
 def offline_inputs(d, last):
     buttons=[]
-    for name in [*REQUESTS, "Arm / Reset", "Pumpdown", "Vent Start", "Close / Stop"]:
+    for name in [*REQUESTS, "Arm / Reset", "Pumpdown", "Vent Start", "Close / Stop", "IG On / Off"]:
         momentary={"style":"latched"} if name not in REQUESTS else {}
         item=d.add("Control",_name=name,type="bool",value="false",outputs="value:OUT.v",**momentary)
         buttons.append(item.get("uid")+".v")
     values=[d.select(v,d.value("Bit",U32,1<<i),d.value("Clear",U32,0)) for i,v in enumerate(buttons)]
     terms=[(f"b{i}",v) for i,v in enumerate(values)]
     flags=d.node("Formula Node",terms,"flags",text="uInt32 flags;\nflags="+ "+".join(n for n,_ in terms)+";")
-    mode=d.add("Control",_name="Mode",type="uint16{OFF,MANUAL,AUTO}",value="0",outputs="value:OUT.v").get("uid")+".v"
+    # The first enum item is already the default. Leave its serialized DefaultData absent.
+    mode=d.add("Control",_name="Mode",type="uint16{OFF,MANUAL,AUTO}",outputs="value:OUT.v").get("uid")+".v"
     fault=d.add("Control",_name="Test condition",type="uint16{"+",".join(FAULTS)+"}",value="0",
                 outputs="value:OUT.v").get("uid")+".v"
     fmt=lambda v:d.node("Number To Decimal String",[("number",v)],"decimal integer string")
@@ -230,7 +233,8 @@ def panel(offline=False):
     text=d.node("System Exec.vi",[("command line",cmd),("standard input",request),("working directory",folder)],"standard output","Call")
     ar=d.node("Spreadsheet String To Array",[("delimiter (Tab)",d.string("|")),("spreadsheet string",text),
         ("array type (2D Dbl)",d.value("Strings","array{string}","[]")),("format string",d.string("%s"))],"array")
-    f=d.multi("Index Array",[("array",ar)]+[("index","")]*15,["element"]*15)
+    field_count=20
+    f=d.multi("Index Array",[("array",ar)]+[("index","")]*field_count,["element"]*field_count)
     d.parent=register
     d.add("Right",inputs="value:"+f[0],outputs="value:OUT.v")
     d.parent=loop
@@ -255,16 +259,21 @@ def panel(offline=False):
     link_error="Model executable unavailable" if offline else "OFFLINE - Acquisition helper unavailable"
     show(link_label,d.select(empty,d.string(link_error),f[1]))
     show("Operating state",d.select(valid,f[2],d.string("Unknown")))
-    show("Chamber pressure",d.select(valid,f[3],d.string("Unavailable")))
+    show("CG pressure",d.select(valid,f[16],d.string("Unavailable")))
+    show("IG pressure",d.select(valid,f[17],d.string("Unavailable")))
+    ig=d.node("Decimal String To Number",[("string",f[18]),("default (0L)",zero)],"number")
+    d.indicator("IG","bool",d.node("Not Equal?",[("x",ig),("y",zero)],"x != y?"))
+    show("Filament status",d.select(valid,f[19],d.string("Unavailable")))
     show("Opening outputs",d.select(valid,f[12],d.string("Unknown")))
     show("Active interlocks",d.select(valid,current,unavailable))
     show("Latched faults",d.select(valid,lat,unavailable))
     sel=d.node("Decimal String To Number",[("string",f[13]),("default (0L)",zero)],"number")
     quality=d.node("Decimal String To Number",[("string",f[14]),("default (0L)",zero)],"number")
+    lamp_positions=d.node("Decimal String To Number",[("string",f[15]),("default (0L)",zero)],"number")
     for i,name in enumerate(VALVES):
         pin=d.value("Offset",U32,i*2)
         picture=d.node("Offline valve lamp.vi" if offline else "Valve pilot lamp.vi",
-                       [("Position word",pos),("Bit offset",pin),("Physical selectors",sel),
+                       [("Position word",lamp_positions),("Bit offset",pin),("Physical selectors",sel),
                                               ("Selector quality",quality)],"Lamp","Call")
         d.indicator(name,"picture",picture)
     d.node("Wait (ms)",[("milliseconds to wait",d.value("Scan interval",U32,200 if offline else 300))],"millisecond timer value")
@@ -277,8 +286,8 @@ def layout(c,offline=False):
     def place(name,x,y,w,h):
         o=c.fp_info[name][2].find("ddo")
         parts=o.findall("partsList/SL__arrayElement")
-        if offline and o.get("class")=="stdBool" and (name in PANEL_BUTTONS or name in REQUESTS):
-            released,pressed=PANEL_BUTTONS.get(name,("00586067","004A7895"))
+        if o.get("class")=="stdBool" and (name=="IG" or (offline and (name in PANEL_BUTTONS or name in REQUESTS))):
+            released,pressed=("00596063","0013A452") if name=="IG" else PANEL_BUTTONS.get(name,("00586067","004A7895"))
             for part in parts:
                 if part.findtext("partID") in ("21","86"):
                     for index,state in enumerate(part.findall("table/SL__arrayElement")):
@@ -337,35 +346,37 @@ def layout(c,offline=False):
         else: c.pane_z.insert(0,lab)
     if offline:
         strip("MAIZE     /     OFFLINE SIMULATION",7,18,829,"00CADDE9",26)
-        strip("MAINTAINED VALVE REQUESTS",63,18,829,"00CADDE9")
-        strip("Roughing and Let-up show selector requests",105,29,387,"00ECF0F2")
-        strip("Turbo and Cryo show modeled reed feedback",105,450,387,"00ECF0F2")
+        strip("MAINTAINED VALVE REQUESTS",60,18,829,"00CADDE9")
+        strip("Roughing and Let-up lamps show output commands",91,29,387,"00ECF0F2")
+        strip("Turbo and Cryo lamps show gate feedback",91,450,387,"00ECF0F2")
         for name,request,x in zip(VALVES,REQUESTS,(33,244,454,665)):
-            place(request,x,99,0,0)
-            place(name,x,146,0,0)
-        strip("MODE AND MOMENTARY CONTROLS",260,18,829,"00CADDE9")
+            place(request,x,122,0,0)
+            place(name,x,164,0,0)
+        strip("MODE AND MOMENTARY CONTROLS",235,18,829,"00CADDE9")
     else:
         strip("",41,18,829,"00E4E3DB",117,True)
         strip("",160,18,829,"00E4E3DB",118,True)
         strip("MAIZE     /     Vacuum control",7,18,829,"00E8CA70")
         for name,x,y in zip(VALVES,(48,303,558,618),(84,84,84,211)):
             place(name,x,y,0,0)
-        strip("Levers follow the physical toggles",190,48,405,"00E4E3DB")
+        strip("Roughing and Let-up lamps show output commands",190,48,490,"00E4E3DB")
         strip("OPEN   Red        CLOSED   Green        UNKNOWN   Grey",224,48,405,"00E4E3DB")
     fields=[
         ("Controller link",18,302,395,39),("Operating state",430,302,255,39),
-        ("Chamber pressure",18,352,242,39),("Opening outputs",277,352,570,39),
-        ("Active interlocks",18,408,435,205),("Latched faults",470,408,377,205),
+        ("CG pressure",18,352,220,40),("IG pressure",252,352,160,40),("IG",431,352,0,0),
+        ("Filament status",495,352,352,40),("Opening outputs",18,402,829,39),
+        ("Active interlocks",18,452,435,165),("Latched faults",470,452,377,165),
         ("End session",744,302,0,0)]
     if offline:
         fields=[
-            ("Mode",18,246,156,0),("Arm / Reset",194,246,0,0),
-            ("Pumpdown",320,246,0,0),("Vent Start",439,246,0,0),
-            ("Close / Stop",570,246,0,0),("End session",742,246,0,0),
-            ("Test condition",18,326,250,0),("Operating state",287,326,305,40),
-            ("Chamber pressure",612,326,235,40),("Model status",18,376,250,40),
-            ("Opening outputs",287,376,560,40),
-            ("Active interlocks",18,432,435,200),("Latched faults",470,432,377,200)]
+            ("Mode",18,268,156,0),("Arm / Reset",194,268,0,0),
+            ("Pumpdown",320,268,0,0),("Vent Start",439,268,0,0),
+            ("Close / Stop",570,268,0,0),("End session",742,268,0,0),
+            ("Test condition",18,326,250,0),("Operating state",287,326,560,40),
+            ("CG pressure",18,376,220,40),("IG pressure",252,376,160,40),("IG",431,376,0,0),
+            ("Filament status",495,376,232,40),("IG On / Off",758,376,0,0),
+            ("Model status",18,426,280,40),("Opening outputs",314,426,533,40),
+            ("Active interlocks",18,482,435,150),("Latched faults",470,482,377,150)]
     for name,x,y,w,h in fields:
         place(name,x,y,w,h)
     c.fp.find("pBounds").text="(46, 0, 735, 895)"

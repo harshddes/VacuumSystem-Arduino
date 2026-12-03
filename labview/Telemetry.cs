@@ -15,7 +15,10 @@ internal static class Telemetry {
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     static readonly string[] Modes = { "OFF", "MANUAL", "AUTO", "MODE UNKNOWN / CONFLICT" };
     static readonly string[] Stages = { "Disarmed", "Armed", "Roughing", "Isolating roughing path",
-        "High vacuum", "Preparing to vent", "Venting", "Closing let-up", "Fault latched" };
+        "Turbo high vacuum", "Preparing to vent", "Venting", "Closing let-up", "Fault latched",
+        "Stopped by operator", "Isolating Turbo for Cryo", "Cryo high vacuum" };
+    static readonly string[] IgStates = { "IG status unavailable", "OFF", "Starting filament", "ON", "OFF - pressure interlock",
+        "OFF - vent, stop or arm interlock", "OFF - start unconfirmed", "OFF - operator selected", "OFF - feedback lost", "Turning OFF" };
 
     static uint Number(string field, uint maximum) {
         uint value;
@@ -24,7 +27,18 @@ internal static class Telemetry {
         return value;
     }
     static string[] Offline(string memory,string reason) {
-        return new[] { memory,"OFFLINE - "+reason,"Unknown","Unavailable","0","0","0","0","0","0","0","0","Unknown","0","0" };
+        return new[] { memory,"OFFLINE - "+reason,"Unknown","Unavailable","0","0","0","0","0","0","0","0","Unknown","0","0",
+            "0","Unavailable","Unavailable","0","IG status unavailable" };
+    }
+
+    static string GaugePressure(string field,string channel,double maximum) {
+        if(field=="-") return "Unavailable";
+        if(field=="NC" && channel!="IG") return "NO "+channel;
+        double p;
+        bool below=field.StartsWith("<");
+        if(!double.TryParse(below ? field.Substring(1) : field,NumberStyles.Float,Inv,out p) || !(p>0 && p<=maximum))
+            throw new FormatException("Invalid "+channel+" pressure");
+        return (below ? "< " : "")+p.ToString("G5",Inv)+" Torr";
     }
     static void Record(string[] row,string[] fields) {
         string directory=Environment.GetEnvironmentVariable("MAIZE_LOG_DIRECTORY");
@@ -54,14 +68,14 @@ internal static class Telemetry {
             row[1]+=" / CSV path invalid";
         }
     }
-    static string[] Decode(string wire,string nonce,string address,string previous) {
-        bool bench=address==BenchAddress;
+    static string[] Decode(string wire,string nonce,string address,string previous,string protocol) {
+        bool bench=address==BenchAddress, extended=protocol=="MAIZE4";
         string[] f=wire.Split(',');
-        if (f.Length!=18 || f[0]!=(bench?"UNO3":"MAIZE3") || f[1]!=nonce)
+        if (f.Length!=(extended?24:18) || f[0]!=protocol || f[1]!=nonce)
             throw new FormatException("Controller protocol or transaction mismatch");
         uint seq=Number(f[2],uint.MaxValue), ms=Number(f[3],uint.MaxValue);
         uint age=Number(f[16],uint.MaxValue), known=Number(f[17],15);
-        uint mode=Number(f[4],3), stage=Number(f[5],8);
+        uint mode=Number(f[4],3), stage=Number(f[5],bench || extended ? 11u : 8u);
         uint selectors=Number(f[6],15), positions=Number(f[7],255);
         for(int i=0;i<2;i++) {
             uint bit=1u<<i;
@@ -72,12 +86,27 @@ internal static class Telemetry {
         Number(f[8],15); Number(f[9],16383);
         Number(f[10],31); Number(f[11],511); Number(f[12],int.MaxValue);
         Number(f[13],int.MaxValue); Number(f[14],15);
-        string pressure="Unavailable";
+        string pressure="Unavailable", cgDisplay="Unavailable", igDisplay="Unavailable";
+        string igLamp="0", igStatus="IG status unavailable";
+        string[] sources={"Unknown","CG1","CG2","IG"};
+        uint source=extended ? Number(f[22],3) : 1;
         if (f[15]!="-") {
             double p;
             if(!double.TryParse(f[15],NumberStyles.Float,Inv,out p) || !(p>0 && p<9.0e9)
                 || Math.Abs(p-1100)<=1) throw new FormatException("Invalid Torr reading");
-            pressure=p.ToString("G5",Inv)+(bench?" bench units / A2":" Torr   /   CG1   /   "+age+" ms");
+            pressure=p.ToString("G5",Inv)+(bench?" bench units / A2":" Torr   /   "+sources[source]+"   /   "+age+" ms");
+        }
+        if(extended) {
+            string[] cg={GaugePressure(f[18],"CG1",1000),GaugePressure(f[19],"CG2",1000)};
+            int page=(int)(DateTime.UtcNow.Ticks/(1500*TimeSpan.TicksPerMillisecond)%2);
+            cgDisplay=cg[page].StartsWith("NO ") ? cg[page] : sources[page+1]+"   "+cg[page];
+            uint feedback=Number(f[21],2), state=Number(f[23],9);
+            string measured=GaugePressure(f[20],"IG",0.05);
+            igLamp=feedback==2 ? "1" : "0";
+            igDisplay=feedback==2 ? measured : state==2 ? "Starting" : feedback==1 ? "OFF" : "Unavailable";
+            igStatus=IgStates[state];
+        } else {
+            cgDisplay=bench || f[15]=="-" ? pressure : "CG1   "+f[15]+" Torr";
         }
         string memory=address+","+seq.ToString(Inv)+","+ms.ToString(Inv);
         string[] old=previous.Split(',');
@@ -87,6 +116,7 @@ internal static class Telemetry {
             if(ds>int.MaxValue || dt>int.MaxValue) return Offline(memory,"Controller restarted or sample out of order");
         }
         uint outputs=Number(f[14],15);
+        uint lampPositions=(positions&240u) | ((outputs&1u)!=0?2u:1u) | ((outputs&2u)!=0?8u:4u);
         string[] names={"Roughing","Let-up","Turbo","Cryo"};
         var open=new System.Collections.Generic.List<string>();
         for(int i=0;i<4;i++) {
@@ -95,11 +125,24 @@ internal static class Telemetry {
             else if((selectors&bit)!=0) open.Add(names[i]+" request inhibited");
         }
         string outText=open.Count==0?"All opening outputs off":string.Join(", ",open.ToArray());
-        var row=new[] { memory,bench?"Online   /   UNO R3 BENCH":"Online   /   "+address,Modes[mode]+"   /   "+Stages[stage],pressure,
-            f[8],f[7],f[9],f[10],f[11],f[13],f[12],"1",outText,f[6],f[17] };
+        bool sequence=stage>=2 && stage<=7 || stage>=10;
+        string stateText=Modes[mode]+"   /   "+(mode==1 && sequence ? "AUTO - " : "")+Stages[stage];
+        var row=new[] { memory,bench?"Online   /   UNO R3 BENCH":"Online   /   "+address,stateText,pressure,
+            f[8],f[7],f[9],f[10],f[11],f[13],f[12],"1",outText,f[6],f[17],lampPositions.ToString(Inv),
+            cgDisplay,igDisplay,igLamp,igStatus };
         Record(row,f);
         return row;
     }
+    static string[] Query(UdpClient socket,string protocol,string address,string previous) {
+        string nonce=Guid.NewGuid().ToString("N").Substring(0,8);
+        byte[] query=Encoding.ASCII.GetBytes(protocol+" R "+nonce+"\n");
+        socket.Send(query,query.Length);
+        IPEndPoint peer=null;
+        byte[] data=socket.Receive(ref peer);
+        if(data.Length>255) throw new FormatException("Oversized controller reply");
+        return Decode(Encoding.ASCII.GetString(data),nonce,address,previous,protocol);
+    }
+
     static string[] Scan(string address,string previous) {
         bool bench=address==BenchAddress;
         if (address.Length==0) return Offline("","Controller address unset in Opta.address");
@@ -109,16 +152,16 @@ internal static class Telemetry {
             !IPAddress.TryParse(address,out ip) || ip.ToString()!=address ||
             ip.GetAddressBytes()[0]==0 || ip.GetAddressBytes()[0]>=224)
             return Offline("","Invalid IPv4 address in Opta.address");
-        using (var socket=new UdpClient(AddressFamily.InterNetwork)) {
+        if(!bench) using(var socket=new UdpClient(AddressFamily.InterNetwork)) {
+            socket.Client.ReceiveTimeout=225;
+            socket.Connect(ip,Port);
+            try { return Query(socket,"MAIZE4",address,previous); }
+            catch(SocketException e) { if(e.SocketErrorCode!=SocketError.TimedOut) throw; }
+        }
+        using(var socket=new UdpClient(AddressFamily.InterNetwork)) {
             socket.Client.ReceiveTimeout=425;
             socket.Connect(ip,Port);
-            string nonce=Guid.NewGuid().ToString("N").Substring(0,8);
-            byte[] query=Encoding.ASCII.GetBytes((bench?"UNO3":"MAIZE3")+" R "+nonce+"\n");
-            socket.Send(query,query.Length);
-            IPEndPoint peer=null;
-            byte[] data=socket.Receive(ref peer);
-            if(data.Length>255) throw new FormatException("Oversized controller reply");
-            return Decode(Encoding.ASCII.GetString(data),nonce,address,previous);
+            return Query(socket,bench?"UNO3":"MAIZE3",address,previous);
         }
     }
     static int BridgeUno(string portName) {

@@ -4,16 +4,18 @@ Open **MAIZE Vacuum.lvproj** in desktop LabVIEW. Under **My Computer**, open **M
 
 To operate the panel without a board, open the separate [MAIZE Offline project](offline/MAIZE%20Offline.lvproj). Its [offline controls and exercises](offline/README.md) cover manual requests, pumpdown, venting and fault recovery.
 
-The live LabVIEW console retains its valve telemetry layout. Each lever reads its physical manual selector. Its four screen indicators show **red for OPEN**, **green for CLOSED**, and **grey for unknown or contradictory position**. Loss of telemetry clears all four indications. See the [replacement faceplate layout](MAIZE_Front_Panel_Opta.svg) for the physical panel and the [offline console](offline/README.md) for the updated operator controls.
+Each live LabVIEW lever reads its physical selector. The four valve lamps show **red for OPEN**, **green for CLOSED**, and **grey for unknown or contradictory gate position**. Roughing and Let-up lamps show the opening commands in both modes. Loss of telemetry clears all four indications. See the [replacement faceplate layout](MAIZE_Front_Panel_Opta.svg) and the [offline console](offline/README.md).
 
 | Rack position | Valve | Source of the lamp |
 |---|---|---|
-| Upper left | Roughing | Physical Roughing toggle |
-| Upper middle | Let-up | Physical Let-up toggle |
+| Upper left | Roughing | Controller opening command |
+| Upper middle | Let-up | Controller opening command |
 | Upper right | Turbo gate | Turbo gate OPEN and CLOSED contacts |
 | Lower right | Cryo gate | Cryo gate OPEN and CLOSED contacts |
 
-A gate with both contacts active shows **CONFLICT**. A gate between endpoints shows **UNKNOWN**. The controller allows an interval between contacts during a commanded movement and trips if the gate misses its travel deadline. The operator can read **Opening outputs** to see which OPEN commands the Opta issued and which manual requests it inhibited. For example, an inhibited Let-up request leaves its selector-derived lamp red. In AUTO, these same two selector-derived lamps continue to follow their toggles while **Opening outputs** reports sequence commands.
+A gate with both contacts active shows **CONFLICT**. A gate between endpoints shows **UNKNOWN**. The controller allows an interval between contacts during movement and trips if a gate misses its deadline. **Opening outputs** identifies the commands the Opta issued and any manual requests it inhibited.
+
+The **CG pressure** readout alternates CG1 and CG2 from the same Hornet about every 1.5 seconds. A channel reported disconnected appears as **NO CG1** or **NO CG2**. **IG pressure** and the green **IG** lamp use Hornet pressure and filament feedback. The live controls use the rack IG pushbutton. The offline console has an **IG On / Off** button that runs the same command logic with modeled readings.
 
 ## Test with an Arduino Uno R3
 
@@ -44,7 +46,7 @@ Press **Ctrl+C** in the launcher to release the COM port. The bench uses its own
 
 ## Operating logic
 
-The physical MANUAL/OFF/AUTO selector chooses the source of requests. A fresh ARM edge with neutral requests and closed valves arms the controller. CLOSE/STOP takes priority. Changing mode cancels openings. After a protective trip, return requests to neutral, correct the failing conditions and close the gates. One ARM/RESET press acknowledges the latch and a subsequent press arms the system. Holding a selector through recovery cannot restart motion.
+The physical MANUAL/OFF/AUTO selector chooses the source of requests. A fresh ARM edge with neutral requests and closed valves arms the controller. With closure, pressure and roughing permits satisfied, PUMPDOWN can start the automatic sequence from armed MANUAL or AUTO. Manual OPEN requests while the sequence owns the valves abort it and latch a conflict. CLOSE/STOP takes priority. Changing mode cancels openings. After a protective trip, return requests to neutral, correct the failing conditions and close the gates. One ARM/RESET press acknowledges the latch and a subsequent press arms the system. Holding a selector through recovery cannot restart motion. See the [operating design](../development/05-rules.md) for the complete sequence rules.
 
 | Opening | Required conditions in addition to healthy common interlocks |
 |---|---|
@@ -53,9 +55,9 @@ The physical MANUAL/OFF/AUTO selector chooses the source of requests. A fresh AR
 | Turbo | Let-up closed, approved pump-path combination, fresh chamber pressure within the turbo limits, turbo at speed and backing ready |
 | Cryo | Let-up closed, approved pump-path combination, fresh chamber pressure within the cryo limits and cryopump cold/ready |
 
-Roughing and Let-up have selector indications. Their provisional closure condition requires a CLOSE selection, an opening output that is off, and the configured closing interval. The controller waits for the interval at startup and after panel I/O recovery before arming. It counts the Roughing path and any incompletely closed gate when checking a change of pump path. Field release requires validating the closing behavior and closure condition against the actual plumbing. Faults involving air, lab enable, coil-feed feedback, selector I/O, contradictory gate feedback or missed travel can inhibit openings. LabVIEW shows current and latched causes and evaluates the same rules in **Vacuum permissions.vi**.
+The provisional closure condition for Roughing and Let-up requires a CLOSE selection, a de-energized opening output and the configured closing interval. The controller waits for the interval at startup and after panel I/O recovery before arming. It counts the Roughing path and any incompletely closed gate when checking a change of pump path. Field release requires validating closure against the actual plumbing. LabVIEW shows current and latched causes and evaluates the same rules in **Vacuum permissions.vi**.
 
-Automatic pumpdown progresses from roughing to roughing isolation to cryo high vacuum. Automatic vent cancels pump openings, waits for isolation and filament-OFF proof, monitors the vent-complete pressure and then closes Let-up. Both sequences use the same opening rules as manual operation. Pressure units, entry dwell, trip hysteresis, travel limits, sequence deadlines and permitted pump combinations are installation settings. The physical lab inhibit remains independent.
+Automatic pumpdown uses Roughing, then Turbo, then Cryo. Cryo opens after cold-ready and low-pressure qualification and Turbo CLOSED feedback. The Hornet IG starts automatically in the high-vacuum sequence once the designated CG qualifies. Vent cancels pump openings and IG enable, waits for isolation and filament-OFF proof, then opens Let-up to the vent-complete pressure. Pressure limits, dwell, travel times, deadlines and pump combinations are installation settings. [Operating rules and pressure sources](../development/05-rules.md)
 
 ## Replacement wiring and field release
 
@@ -65,17 +67,19 @@ This schedule follows the replacement panel. The controls are four black CLOSE/O
 |---|---|
 | Opta I1–I4 | Cryo CLOSED, Cryo OPEN, Turbo CLOSED, Turbo OPEN |
 | Opta I5–I7 | Turbo at speed, backing ready, vent process safe |
+| Opta I8 | Proposed local momentary IG on/off request |
 | D1608S I1–I4 | Roughing, Let-up, Turbo, Cryo manual OPEN requests |
 | D1608S I5–I10 | MANUAL and AUTO mode contacts, blue ARM/RESET, red NC CLOSE/STOP healthy, white PUMPDOWN and yellow VENT START |
 | D1608S I11–I16 | Air OK, roughing ready, cryo ready, filament OFF, lab enable, coil-feed inhibit feedback |
 | Base relays 1–4 | Roughing, Let-up, Turbo and Cryo opening outputs, respectively |
 | D1608S Q1 | Switch the external 24 V supply to the red fault lamp when a fault is latched, once the lamp's wiring is verified |
+| E2 mechanical Q3 | Proposed isolated, de-energize-to-OFF Hornet digital IG enable. Verify its fail response and keep the independent inhibit in the enable path |
 | Protected 24 V control rail | Green control-power lamp |
 | Opta RS-485 | Hornet gauge. Bench-qualify the LCD addressing, bus isolation and gauge coexistence before adding display writes |
 
 The as-delivered sketch holds actuator commands inhibited. The actuator adapter supports verified maintained, energized-to-open equipment with the established de-energized close response. Field confirmation includes the independent inhibit, input polarity, closing behavior after power or air loss, actual pump routing, qualified pressure/readiness interfaces, limits and travel times. The locally mounted LCD still needs its RS-485 write integration and an on-bench check. The Opta owns the opening permits.
 
-The repository gives the operating conditions and keeps the commissioning values open. Its pressure record has unset cryo limits and travel times. The measured single-gate travel and pressure traces in the Uno bench folder describe a separate rig. The replacement firmware leaves numerical process settings unset until MAIZE values are entered. See the [permission rules](../development/05-rules.md), the [configuration record](../development/interfaces/configuration-record.json) and the [bench field record](../development/bench-prep/06-field-holds.md).
+The numerical process settings remain unset. Commission the Hornet's firmware and Torr mode, identify which CG measures the chamber, prove the CG/IG overlap and IG ON/OFF replies, and qualify the 100 µA digital input mode and de-energized response before enabling control. The installed 3351-100 firmware has bench CG evidence. The IG interface and thresholds still require rack acceptance. [Configuration record](../development/interfaces/configuration-record.json), [bench field record](../development/bench-prep/06-field-holds.md)
 
 ### Supply and coil protection
 
@@ -87,7 +91,7 @@ The [HDR-60-24](https://www.meanwell.com/Upload/PDF/HDR-60/HDR-60-SPEC.PDF) has 
 
 The matching Opta firmware and [Opta.address](Opta.address) use **192.168.10.42** on the proposed local Ethernet segment. Set the PC-side address file to the actual controller address when installed. The native VI invokes the supplied Windows helper **MAIZE.Telemetry.exe** from its own directory. The application uses read-only UDP on port **44820**. No Opta-specific LabVIEW driver is needed.
 
-MAIZE3 responses carry a request nonce, controller sequence and uptime, mode and stage, physical selectors and their quality, four positions, requested and commanded openings, readiness and timing flags, current and latched faults, and the Hornet CG1 pressure in Torr with sample age. A timeout, stalled sample or rejected packet clears the display. Valid samples and communication-loss transitions are recorded to daily CSV files under **%LOCALAPPDATA%\MAIZE Vacuum\Logs**. An acquisition failure records empty measurements. The controller continues enforcing interlocks independently of recording.
+MAIZE4 adds individual CG1, CG2 and IG readings, filament feedback and the qualified chamber pressure source. The helper can still read MAIZE3 frames and the Uno bench. A timeout, stalled sample or rejected packet clears the display. Daily CSV files under **%LOCALAPPDATA%\MAIZE Vacuum\Logs** record the selected pressure and controller sample. An acquisition failure records empty measurements. The controller enforces interlocks independently of recording.
 
 ## Build and verification
 

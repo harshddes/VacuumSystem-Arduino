@@ -17,12 +17,12 @@ FW=ROOT/"firmware/OptaTelemetry"
 
 def compile_controller(directory):
     # Exercise the actual controller with non-deployable unit-test limits.
-    for src in ("PermissionRules.h","Controller.h"):
+    for src in ("PermissionRules.h","Controller.h","IonGauge.h","Hornet.h"):
         shutil.copy(FW/src,directory/src)
     fixture=(FW/"Installation.h").read_text()
     values={"autoPathQualified":"true","travelOpenMs":"60","travelCloseMs":"60",
-            "pressureDwellMs":"5","roughdownMs":"1000","ventMs":"1000",
-            "cryoEnterTorr":"1","cryoTripTorr":"2","turboEnterTorr":"1","turboTripTorr":"2",
+            "pressureDwellMs":"5","roughdownMs":"1000","turboToCryoMs":"1000","ventMs":"1000",
+            "cryoEnterTorr":"0.1f","cryoTripTorr":"2","turboEnterTorr":"1","turboTripTorr":"2",
             "roughCrossoverTorr":"0.9","ventCompleteTorr":"10","allowedPumpMasks":"4370"}
     for key,val in values.items():
         fixture,count=re.subn(r'\b'+key+r'=(false|0)\b',key+"="+val,fixture)
@@ -35,13 +35,14 @@ def compile_controller(directory):
 
 def transport(directory):
     exe=directory/"MAIZE.Telemetry.exe"
-    shutil.copy2(ROOT/exe.name,exe)
+    source=Path(os.environ.get("MAIZE_VERIFY_TELEMETRY",ROOT/exe.name))
+    shutil.copy2(source,exe)
     (directory/"Opta.address").write_text("127.0.0.1")
     def scan(memory=""):
         env=dict(os.environ,MAIZE_LOG_DIRECTORY=str(directory/"logs"))
         p=subprocess.run([str(exe)],input=memory,text=True,capture_output=True,check=True,timeout=5,env=env)
         row=p.stdout.split("|")
-        assert len(row)==15,row
+        assert len(row)==20,row
         return row
     def frame(nonce,seq,**override):
         fields=["MAIZE3",nonce,seq,seq*20,1,1,1,86,1,16351,31,0,0,0,1,"0.0004",120,15]
@@ -57,6 +58,8 @@ def transport(directory):
         server.settimeout(5)
         def answer():
             for case in cases:
+                query,peer=server.recvfrom(128)
+                assert re.fullmatch(rb"MAIZE4 R ([a-f0-9]{8})\n",query)
                 query,peer=server.recvfrom(128)
                 match=re.fullmatch(rb"MAIZE3 R ([a-f0-9]{8})\n",query)
                 assert match
@@ -78,6 +81,27 @@ def transport(directory):
     logged=[r for f in logs for r in csv.DictReader(f.read_text().splitlines())]
     assert any(r["open_outputs"]=="1" and r["pressure_torr"]=="0.0004" for r in logged)
     assert any(r["link"].startswith("OFFLINE") and r["positions"]=="" for r in logged)
+    # The extended transaction carries one Hornet's individual channels and confirmed IG state.
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as server:
+        server.bind(("127.0.0.1",44820))
+        server.settimeout(5)
+        def gauges_reply():
+            for seq,feedback,source,state,ig in ((20,2,3,3,"0.000073"),(21,1,1,2,"-")):
+                query,peer=server.recvfrom(128)
+                match=re.fullmatch(rb"MAIZE4 R ([a-f0-9]{8})\n",query)
+                assert match
+                line=frame(match[1].decode(),seq,**{"5":11 if seq==20 else 4,"14":8 if seq==20 else 4,
+                         "15":ig if feedback==2 else "0.001","7":149 if seq==20 else 101,"6":0})
+                suffix=",0.001,NC,{},{},{},{}".format(ig,feedback,source,state)
+                server.sendto((line.replace("MAIZE3,","MAIZE4,",1)+suffix).encode(),peer)
+        t=threading.Thread(target=gauges_reply,daemon=True);t.start()
+        high_vacuum=scan()
+        warming=scan(high_vacuum[0])
+        t.join(5)
+        assert not t.is_alive()
+    assert high_vacuum[2].endswith("Cryo high vacuum") and high_vacuum[17:20]==["7.3E-05 Torr","1","ON"]
+    assert high_vacuum[16] in ("CG1   0.001 Torr","NO CG2")
+    assert warming[17:20]==["Starting","0","Starting filament"]
     (directory/"Opta.address").write_text("uno")
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as server:
         server.bind(("127.0.0.1",44820))

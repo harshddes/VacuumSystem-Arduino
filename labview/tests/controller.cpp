@@ -1,5 +1,7 @@
 #include "Installation.h"
 #include "Controller.h"
+#include "Hornet.h"
+#include "IonGauge.h"
 #include <cassert>
 #include <iostream>
 
@@ -10,7 +12,7 @@ struct Rack {
     Snapshot s;
     Rack(Mode mode=Manual) {
         s.mode=mode; s.basic=healthy; s.positions=85; s.pressureValid=true;
-        s.validPanel=true; s.processSafe=true; s.torr=0.5f;
+        s.validPanel=true; s.processSafe=true; s.torr=0.05f;
         scan(); scan(installation::travelCloseMs);
     }
     void scan(unsigned increment=10,bool released=true) {
@@ -87,22 +89,101 @@ int main() {
     lost.s.torr=1.5f;lost.scan();assert(lost.c.command==Cryo); // below trip after authorized entry
     lost.s.pressureValid=false;lost.scan();assert(!lost.c.command && (lost.c.latch&(1u<<21)));
     Rack stop;stop.arm();stop.set(Rough);stop.scan();stop.s.basic&=~1u;
-    stop.scan();assert(!stop.c.command && stop.c.latch);
+    stop.scan();assert(!stop.c.command && (stop.c.latch&1u));
+    Rack manualToAuto;
+    manualToAuto.arm();
+    manualToAuto.set(Vent);manualToAuto.scan();assert(manualToAuto.c.command==Vent);
+    manualToAuto.set(0);manualToAuto.scan();
+    manualToAuto.start();
+    assert(manualToAuto.c.pumpdownBlock==CloseValvesFirst && manualToAuto.c.armed() && !manualToAuto.c.latch);
+    manualToAuto.scan(installation::travelCloseMs);
+    manualToAuto.s.torr=5;manualToAuto.start();
+    assert(manualToAuto.c.sequenceActive() && manualToAuto.c.command==Rough);
+    manualToAuto.set(Turbo);manualToAuto.scan();
+    assert(!manualToAuto.c.command && (manualToAuto.c.latch&1024u));
+    Rack operatorStop(Auto);
+    operatorStop.arm();operatorStop.s.torr=5;operatorStop.start();
+    assert(operatorStop.c.command==Rough);
+    operatorStop.s.stopRequested=true;operatorStop.s.pump=true;operatorStop.scan();
+    assert(operatorStop.c.stage==Stopped && !operatorStop.c.latch && !operatorStop.c.command);
+    operatorStop.s.stopRequested=false;operatorStop.scan();
+    assert(operatorStop.c.stage==Stopped && !operatorStop.c.command);
+    operatorStop.s.pump=false;operatorStop.scan(installation::travelCloseMs);operatorStop.arm();
+    assert(operatorStop.c.stage==Armed && !operatorStop.c.command);
     Rack swap;swap.arm();swap.set(Rough);swap.scan();swap.s.mode=Auto;swap.scan();
     assert(!swap.c.command && !swap.c.armed());
     Rack config;config.s.arm=true;config.scan(10,false);assert(!config.c.armed());
     Rack autoRig(Auto);autoRig.s.torr=5;autoRig.arm();autoRig.start();assert(autoRig.c.command==Rough);
     autoRig.s.torr=0.5f;autoRig.scan();assert(!autoRig.c.command && autoRig.c.stage==Isolating);
-    autoRig.scan(30);assert(!autoRig.c.command);autoRig.scan(40);assert(autoRig.c.command==Cryo);
+    autoRig.scan(30);assert(!autoRig.c.command);autoRig.scan(40);assert(autoRig.c.command==Turbo);
+    autoRig.s.positions=101;autoRig.scan();
+    autoRig.s.torr=0.05f;autoRig.s.basic&=~256u;autoRig.scan();autoRig.scan();
+    assert(autoRig.c.stage==HighVacuum && autoRig.c.command==Turbo);
+    autoRig.s.basic|=256u;autoRig.scan();
+    assert(autoRig.c.stage==TurboIsolation && !autoRig.c.command);
+    auto jam=autoRig;
+    jam.scan(61);
+    assert(jam.c.latch&(1u<<25) && !jam.c.command);
+    autoRig.s.positions=69;autoRig.scan();
+    assert(autoRig.c.stage==TurboIsolation && !autoRig.c.command);
+    autoRig.s.torr=0.2f;autoRig.s.positions=85;autoRig.scan();
+    assert(autoRig.c.stage==TurboIsolation && !autoRig.c.command);
+    autoRig.s.torr=0.05f;autoRig.scan();
+    assert(!autoRig.c.command);
+    autoRig.scan();
+    assert(autoRig.c.stage==CryoHighVacuum && autoRig.c.command==Cryo);
     autoRig.s.positions=149;autoRig.scan();autoRig.s.vent=true;autoRig.scan();
     assert(!autoRig.c.command && autoRig.c.stage==VentPreparation);
     autoRig.s.vent=false;autoRig.s.positions=85;autoRig.s.basic&=~64u;autoRig.scan();
     assert(!autoRig.c.command);autoRig.s.basic|=64;autoRig.scan();assert(autoRig.c.command==Vent);
     autoRig.s.torr=12;autoRig.scan();assert(!autoRig.c.command && autoRig.c.stage==VentClosing);
     autoRig.scan(65);assert(autoRig.c.stage==Armed);
+    Rack noBacking(Auto);noBacking.arm();noBacking.s.torr=5;noBacking.start();
+    noBacking.s.torr=0.5f;noBacking.scan();assert(noBacking.c.stage==Isolating && !noBacking.c.command);
+    noBacking.s.basic&=~1024u;noBacking.scan(65);
+    assert(!noBacking.c.command && (noBacking.c.latch&(1u<<20)));
     Rack deadline(Auto);deadline.arm();deadline.s.torr=10;deadline.start();deadline.scan(1001);
     assert(deadline.c.latch&(1u<<26));
     Rack wrap; wrap.s.time=0xfffffff0u;wrap.arm();wrap.set(Cryo);wrap.scan();assert(wrap.c.command==Cryo);
     wrap.s.positions=21;wrap.scan(80);assert(wrap.c.latch&(1u<<25));
+
+    IonGauge ig;
+    ig.tick(5,true,true,true,true,false,false,IgProvenOff,1000);
+    assert(!ig.command && ig.state(IgProvenOff)==IgPressureBlocked);
+    ig.tick(10,true,true,true,false,true,true,IgProvenOff,1000);
+    assert(ig.command && ig.state(IgProvenOff)==IgStarting);
+    ig.tick(500,true,true,true,false,true,true,IgProvenOn,1000);
+    assert(ig.command && ig.state(IgProvenOn)==IgOn);
+    ig.tick(510,true,true,true,true,true,true,IgProvenOn,1000);
+    assert(!ig.command && ig.state(IgProvenOn)==IgStopping);
+    ig.tick(600,true,true,true,false,true,true,IgProvenOff,1000);
+    assert(!ig.command && ig.state(IgProvenOff)==IgOffSelected);
+    ig.tick(610,true,true,true,true,true,true,IgProvenOff,1000);
+    ig.tick(1700,true,true,true,false,true,true,IgProvenOff,1000);
+    assert(!ig.command && ig.state(IgProvenOff)==IgStartFailed);
+    ig.tick(1710,true,true,true,true,true,true,IgProvenOff,1000);
+    ig.tick(1720,true,false,false,false,true,true,IgProvenOn,1000);
+    assert(!ig.command);
+
+    uint8_t query[9];
+    assert(hornet::query(query,1,hornet::readCg1)==9 && query[8]==0xf1);
+    uint8_t captured[]={0x2a,0x01,0x03,0x00,0x7f,0x2d,0x48,0x44,0x23};
+    float torr;
+    assert(hornet::decodePressure(captured,9,1,hornet::readCg1,torr)==hornet::Pressure && torr>800 && torr<802);
+    assert(hornet::decodePressure(captured,9,1,hornet::readCg2,torr)==hornet::Unavailable);
+    assert(hornet::decodePressure(captured,8,1,hornet::readCg1,torr)==hornet::Unavailable);
+    auto updateReading=[&](uint8_t command,float pressure) {
+        captured[2]=command;
+        memcpy(captured+4,&pressure,sizeof pressure);
+        captured[8]=hornet::checksum(captured,8);
+    };
+    updateReading(hornet::readCg2,1100.f);
+    assert(hornet::decodePressure(captured,9,1,hornet::readCg2,torr)==hornet::NoSensor);
+    updateReading(hornet::readIg,9.9e9f);
+    assert(hornet::decodePressure(captured,9,1,hornet::readIg,torr)==hornet::Unavailable);
+    updateReading(hornet::readIg,1e-4f);
+    assert(hornet::decodePressure(captured,9,1,hornet::readIg,torr)==hornet::Pressure);
+    captured[3]=2;captured[8]=hornet::checksum(captured,8);
+    assert(hornet::decodePressure(captured,9,1,hornet::readIg,torr)==hornet::Unavailable);
     std::cout<<"Controller permission, recovery, sequence and rollover checks passed\n";
 }

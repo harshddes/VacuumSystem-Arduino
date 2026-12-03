@@ -11,7 +11,9 @@
 		</Item>
 		<Item Name="Opta controller" Type="Folder">
 			<Item Name="Controller.h" Type="Document" URL="../firmware/OptaTelemetry/Controller.h"/>
+			<Item Name="Hornet.h" Type="Document" URL="../firmware/OptaTelemetry/Hornet.h"/>
 			<Item Name="Installation.h" Type="Document" URL="../firmware/OptaTelemetry/Installation.h"/>
+			<Item Name="IonGauge.h" Type="Document" URL="../firmware/OptaTelemetry/IonGauge.h"/>
 			<Item Name="OptaTelemetry.ino" Type="Document" URL="../firmware/OptaTelemetry/OptaTelemetry.ino"/>
 			<Item Name="PermissionRules.h" Type="Document" URL="../firmware/OptaTelemetry/PermissionRules.h"/>
 			<Item Name="UnoBench.h" Type="Document" URL="../firmware/OptaTelemetry/UnoBench.h"/>
