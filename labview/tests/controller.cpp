@@ -2,6 +2,7 @@
 #include "Controller.h"
 #include "Hornet.h"
 #include "IonGauge.h"
+#include "FaultHistory.h"
 #include <cassert>
 #include <iostream>
 
@@ -55,6 +56,27 @@ int main() {
     }
     assert(evaluate(Vent,85,all,site&~16,0)&(1u<<28));
     for(unsigned e:{16u,32u,64u,128u,256u}) assert(evaluate(0,85,all,site,e)!=0);
+    assert(evaluate(15,170,31|64,1|32,0)==0); // Manual Maintenance removes process-path checks only.
+    assert(evaluate(15,170,31,1|32,0)==(1UL<<16));
+    assert(evaluate(15,170,29|64,1|32,0)==2);
+    assert(evaluate(15,250,31|64,1|32,0)&64);
+
+    LetUpSwitch letUp;
+    const uint32_t press=0xfffffff0u;
+    assert(letUp.update(press-1,false,true,true)==NoLetUpAction);
+    assert(letUp.update(press,true,true,true)==NoLetUpAction);
+    assert(letUp.update(press+4999u,true,true,true)==NoLetUpAction);
+    assert(letUp.update(press+4999u,false,true,true)==OpenLetUp);
+    assert(letUp.update(10000,true,true,true)==NoLetUpAction);
+    assert(letUp.update(15000,true,true,true)==GuardedVent);
+    assert(letUp.update(15001,true,true,true)==NoLetUpAction);
+    assert(letUp.update(15002,false,true,true)==NoLetUpAction);
+    assert(letUp.update(16000,true,true,true)==NoLetUpAction);
+    assert(letUp.update(21000,true,false,true)==NoLetUpAction); // Stop at the hold threshold.
+    assert(letUp.update(21500,true,true,true)==NoLetUpAction);
+    assert(letUp.update(21501,false,true,true)==NoLetUpAction);
+    assert(letUp.update(22000,true,true,false)==GuardedVent);
+    assert(letUp.update(22001,false,true,false)==NoLetUpAction);
 
     Rack startup;
     startup.c=Controller();
@@ -165,6 +187,37 @@ int main() {
     ig.tick(1720,true,false,false,false,true,true,IgProvenOn,1000);
     assert(!ig.command);
 
+    IonGauge panelIg;
+    IgPermits permits{true,true,true,true,true,true,true,false};
+    panelIg.tickPanel(0,permits,false,IgProvenOff,5,1000);
+    assert(!panelIg.command);
+    panelIg.tickPanel(5,permits,false,IgProvenOff,5,1000);
+    assert(panelIg.command);
+    panelIg.tickPanel(6,permits,true,IgProvenOff,5,1000); // Cancel even before filament feedback.
+    assert(!panelIg.command && panelIg.manualOff);
+    panelIg.tickPanel(12,permits,false,IgProvenOff,5,1000);
+    assert(!panelIg.command);
+    panelIg.tickPanel(13,permits,true,IgProvenOff,5,1000);
+    assert(panelIg.command && !panelIg.manualOff);
+    permits.entryPressure=false;
+    panelIg.tickPanel(14,permits,false,IgProvenOn,5,1000);
+    permits.armed=false;
+    panelIg.tickPanel(15,permits,false,IgProvenOn,5,1000);
+    assert(panelIg.command);
+    permits.holdPressure=false;
+    panelIg.tickPanel(16,permits,false,IgProvenOn,5,1000);
+    assert(!panelIg.command && panelIg.state(IgProvenOff)==IgPressureBlocked);
+    permits.armed=permits.holdPressure=permits.entryPressure=true;
+    permits.automatic=false;
+    panelIg.tickPanel(17,permits,false,IgProvenOff,5,1000);
+    panelIg.tickPanel(22,permits,false,IgProvenOff,5,1000);
+    assert(!panelIg.command);
+    panelIg.tickPanel(23,permits,true,IgProvenOff,5,1000);
+    assert(panelIg.command);
+    permits.independent=false;
+    panelIg.tickPanel(24,permits,false,IgProvenOn,5,1000);
+    assert(!panelIg.command);
+
     uint8_t query[9];
     assert(hornet::query(query,1,hornet::readCg1)==9 && query[8]==0xf1);
     uint8_t captured[]={0x2a,0x01,0x03,0x00,0x7f,0x2d,0x48,0x44,0x23};
@@ -185,5 +238,29 @@ int main() {
     assert(hornet::decodePressure(captured,9,1,hornet::readIg,torr)==hornet::Pressure);
     captured[3]=2;captured[8]=hornet::checksum(captured,8);
     assert(hornet::decodePressure(captured,9,1,hornet::readIg,torr)==hornet::Unavailable);
+    assert(hornet::query(query,1,hornet::readStatus)==5 && hornet::query(query,1,hornet::readControlStatus)==6);
+    assert(hornet::query(query,1,hornet::readOverpressure)==8 && hornet::query(query,1,0x05)==0);
+    uint8_t status[]={0x2a,1,hornet::readControlStatus,0xff,0x1f,0};
+    uint16_t flags=0;
+    status[5]=hornet::checksum(status,5);
+    assert(hornet::decodeControlStatus(status,6,1,flags) && flags==0x1fff && (flags&hornet::faultMask)==0x3f8);
+    assert(!hornet::decodeControlStatus(status,6,2,flags));
+    assert(!hornet::decodeControlStatus(status,5,1,flags));
+    status[3]^=2;
+    assert(!hornet::decodeControlStatus(status,6,1,flags));
+    uint8_t setting[]={0x2a,1,hornet::readOverpressure,0,0,0,0,0};
+    const float trip=0.05f;
+    memcpy(setting+3,&trip,sizeof trip);
+    setting[7]=hornet::checksum(setting,7);
+    assert(hornet::decodeOverpressure(setting,8,1)==trip);
+    assert(hornet::decodeOverpressure(setting,8,2)==0);
+
+    FaultHistory recent;
+    assert(recent.observe(1,0,0,0,64));
+    assert(!recent.observe(2,0,0,0,64));
+    assert(recent.observe(3,1,0,0,64|16) && recent.entries[0].hornet==16 && recent.entries[0].tripped==1);
+    assert(!recent.observe(4,1,0,0));
+    assert(recent.observe(5,1,0,0,64));
+    assert(recent.recorded==3 && recent.entries[0].hornet==64 && recent.entries[2].timestamp==1);
     std::cout<<"Controller permission, recovery, sequence and rollover checks passed\n";
 }

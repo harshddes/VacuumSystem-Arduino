@@ -10,6 +10,17 @@ constexpr int cryoClosed=1, cryoOpen=2, turboClosed=3, turboOpen=4;
 constexpr int turboAtSpeed=5, backingReady=6, ventProcessSafe=7;
 constexpr int igToggle=8; // Proposed local IG pushbutton, assigned only after verification.
 constexpr int selector[4]={9,10,11,12}; // Roughing, Let-up, Turbo, Cryo
+// Spring-return panel uses selector[] for OPEN and these separate signed input numbers for CLOSE.
+// Verify each contact and both expansion modules before enabling. E2 I1..I16 = 25..40.
+constexpr bool springReturnPanel=false;
+constexpr int selectorClose[4]={0,0,0,0};
+constexpr float autoTurboCrossoverTorr=0;
+// Verify both complementary contacts on the Normal / Maintenance key.
+constexpr bool maintenanceSelectorVerified=false;
+constexpr int normalContact=0, maintenanceContact=0;
+constexpr uint32_t modeIsolationMs=0; // Qualified worst-case valve and filament-OFF verification deadline.
+// A configured NTP server resynchronizes the Opta WiFi's UTC RTC. A blank SSID uses Ethernet.
+constexpr char timeServer[]="", timeWifiSsid[]="", timeWifiPassphrase[]="";
 constexpr int manual=13, automatic=14, arm=15, stopHealthy=16, pumpStart=17, ventStart=18;
 constexpr int air=19, roughReady=20, cryoReady=21, filamentOff=22, lab=23, inhibitFeedback=24;
 constexpr int openRelay[4]={1,2,3,4}; // Proposed new wiring in the same faceplate order
@@ -25,7 +36,7 @@ constexpr float roughCrossoverTorr=0, ventCompleteTorr=0;
 // Bit n permits the complete simultaneous pump-path mask n (Rough=1, Turbo=4, Cryo=8).
 constexpr uint16_t allowedPumpMasks=0;
 constexpr bool hornetReadEnabled=false, hornetTorrVerified=false, chamberGaugeQualified=false;
-constexpr bool hornetIgControlVerified=false, hornetIgPressureQualified=false;
+constexpr bool hornetIgControlVerified=false, hornetIgPressureQualified=false, hornetStatusVerified=false;
 // Use the verified chamber CG channel and its usable lower limit. IG control assumes a verified 100 uA DIGITAL mode.
 constexpr uint8_t hornetAddress=1, chamberCgChannel=0; // Configure chamberCgChannel to CG1 (1) or CG2 (2).
 constexpr float chamberCgFloorTorr=0, igStartTorr=0, igStopTorr=0;

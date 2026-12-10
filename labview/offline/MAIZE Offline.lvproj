@@ -6,7 +6,10 @@
 		<Property Name="specify.custom.address" Type="Bool">false</Property>
 		<Item Name="Interlock messages.vi" Type="VI" URL="../../Interlock messages.vi"/>
 		<Item Name="MAIZE Offline Console.vi" Type="VI" URL="../MAIZE Offline Console.vi"/>
+		<Item Name="MAIZE Offline Console v2.vi" Type="VI" URL="../MAIZE Offline Console v2.vi"/>
 		<Item Name="MAIZE.Offline.exe" Type="Document" URL="../MAIZE.Offline.exe"/>
+		<Item Name="MAIZE.Offline.v2.exe" Type="Document" URL="../MAIZE.Offline.v2.exe"/>
+		<Item Name="Offline interlock messages v2.vi" Type="VI" URL="../Offline interlock messages v2.vi"/>
 		<Item Name="Offline valve lamp.vi" Type="VI" URL="../Offline valve lamp.vi"/>
 		<Item Name="OfflineController.cpp" Type="Document" URL="../OfflineController.cpp"/>
 		<Item Name="README.md" Type="Document" URL="../README.md"/>

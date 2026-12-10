@@ -94,6 +94,28 @@ Cancel pump opening requests → turn off hot filaments by the validated control
 
 Use nonblocking state-machine timers, not long `delay()` calls. Continue evaluating CLOSE, faults and sensor freshness in every state. Include maximum roughdown, motion and vent times, but set them only from measured behavior.
 
+## Spring-return controller
+
+The v2 console exercises the Opta's momentary inputs. Neutral releases the request. The controller holds an authorized opening until the operator closes it or an interlock, sequence action or stop removes it. The two gate lamps follow endpoint feedback. Roughing and Let-up use the resulting output state and a verified closing interval. A refused request leaves healthy valve outputs in effect and stays visible in operator guidance. A protective trip clears every opening output and leaves the controller Disarmed with the reason. Committed fault history persists through Opta power cycles on the LittleFS user partition.
+
+Both roughing pump types use the same sequence. At automatic crossover the controller closes the chamber Roughing valve and waits for its closing interval. It opens Turbo once fresh pressure remains within the automatic entry limit and the speed and backing signals are ready. If crossover pressure rises above that limit during isolation, Turbo stays closed pending recovery or the sequence timeout. Manual openings in Normal obey the same path exclusivity. The chamber Roughing valve and the Turbo's backing line have separate functions. Qualify that the backing path remains available with Roughing closed, especially if they share a pump.
+
+For the offline exercise, the manual Turbo ceiling is 500 mTorr, the automatic crossover is 100 mTorr, and Cryo can join Turbo with cold-ready and path permission at 80 mTorr or below. Rack qualification sets the hardware limits. At 80 mTorr the Cryo-Torr 8's 150 Torr·L rating corresponds to about 1,875 L before applying a safety margin. The gate differential and connected volume and gas loads also constrain entry. [Edwards Cryo-Torr specifications](https://www.edwardsvacuum.com/en-us/semiconductor/our-products/cryo-torr-cryopumps), [Varian Turbo-V 250 instruction manual](https://www.idealvac.com/files/manualsII/Varian_V250_Turbo_Pump.pdf)
+
+Automatic hold can keep Turbo and Cryo open until the daily cutoff at 21:00 EST (UTC−05:00). Cryo remains isolated until a fresh, permitted manual request or a new pre-cutoff automatic run. A manual reopening during automatic hold is subject to the next day's cutoff. Loss of usable time also isolates automatic Cryo. The offline console uses the laptop clock. The Opta WiFi uses its retained RTC with optional NTP resynchronization. [Opta clock and storage configuration](../labview/README.md#opta-wifi-clock)
+
+In Normal, Let-up OPEN from any armed operating state cancels pumpdown or hold and starts the guarded vent. In Maintenance, hold OPEN for five seconds to request that sequence. Guarded vent closes the valve paths, waits for closure, filament-OFF and vent permissions, then opens Let-up. Successful completion returns to manual operation while Armed. Loss of a protective permit or a failed closure can latch a fault.
+
+The **Normal / Maintenance** key selects the operating policy. Either key position supports automatic pumpdown and guarded venting with the normal safeguards. In Maintenance, an accepted manual valve command takes over and retains the other valve commands. A refused opening is recorded and the automatic sequence continues.
+
+Manual Maintenance allows every valve combination. The controller bypasses the Normal pressure, pump readiness, and valve overlap checks for those manual commands. The electrical, air, IG and valve-travel protections apply. A short Let-up OPEN press opens only Let-up upon release and waits for filament OFF if needed. A five-second press starts guarded vent while held and consumes the press until the switch returns to neutral.
+
+On a keyed mode change, drop every valve opening and IG command, cancel the sequence and pending manual requests, and wait for both gate CLOSED contacts, the Roughing and Let-up closure intervals and the filament-OFF proof. Display Disarmed throughout. A missed deadline latches a fault. After a stop, trip, or handoff, a single fresh Arm / Reset press clears any latch and arms the controller once the cause has cleared, valves have closed and switches are neutral. Start new motion with a subsequent request.
+
+The spring-return IG runs automatically after the armed chamber reaches qualified entry pressure, including manual operation. An already proved ON filament may remain on through an ordinary valve stop when its own independent protections stay healthy. A Let-up opening request, mode handoff, loss of safe pressure or status, or a Hornet fault removes enable. Deliberate OFF survives continued operation, stop, vent and mode handoffs until the operator re-enables the IG at safe pressure. [Hornet configuration and indications](../labview/README.md#hornet-ig-control)
+
+Cryo regeneration uses the pump's own approved service provisions with the chamber valves CLOSED and filament OFF. The cabinet outage design requires de-energized physical closure and re-arming on return of power. Both arrangements require field acceptance on the installed equipment. [Cryo regeneration and outage design](../labview/README.md#turbo-drive-and-cryo-regeneration)
+
 ## Future firmware structure
 
 `input adapters → normalized snapshot → requests/mode → permission evaluator → sequence state machine → actuator adapters`

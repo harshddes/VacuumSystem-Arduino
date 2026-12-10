@@ -16,9 +16,11 @@ internal static class Telemetry {
     static readonly string[] Modes = { "OFF", "MANUAL", "AUTO", "MODE UNKNOWN / CONFLICT" };
     static readonly string[] Stages = { "Disarmed", "Armed", "Roughing", "Isolating roughing path",
         "Turbo high vacuum", "Preparing to vent", "Venting", "Closing let-up", "Fault latched",
-        "Stopped by operator", "Isolating Turbo for Cryo", "Cryo high vacuum" };
+        "Stopped by operator", "Isolating Turbo for Cryo", "Cryo high vacuum", "Turbo hold" };
+    static readonly string[] RackModes = { "Normal", "Maintenance", "Isolated service", "Mode unavailable" };
     static readonly string[] IgStates = { "IG status unavailable", "OFF", "Starting filament", "ON", "OFF - pressure interlock",
-        "OFF - vent, stop or arm interlock", "OFF - start unconfirmed", "OFF - operator selected", "OFF - feedback lost", "Turning OFF" };
+        "OFF - vent or arm interlock", "OFF - start unconfirmed", "OFF - operator selected", "OFF - feedback lost", "Turning OFF",
+        "OFF - Hornet fault" };
 
     static uint Number(string field, uint maximum) {
         uint value;
@@ -28,7 +30,7 @@ internal static class Telemetry {
     }
     static string[] Offline(string memory,string reason) {
         return new[] { memory,"OFFLINE - "+reason,"Unknown","Unavailable","0","0","0","0","0","0","0","0","Unknown","0","0",
-            "0","Unavailable","Unavailable","0","IG status unavailable" };
+            "0","Unavailable","Unavailable","0","IG status unavailable","Hornet status unavailable","Unavailable","0" };
     }
 
     static string GaugePressure(string field,string channel,double maximum) {
@@ -39,6 +41,33 @@ internal static class Telemetry {
         if(!double.TryParse(below ? field.Substring(1) : field,NumberStyles.Float,Inv,out p) || !(p>0 && p<=maximum))
             throw new FormatException("Invalid "+channel+" pressure");
         return (below ? "< " : "")+p.ToString("G5",Inv)+" Torr";
+    }
+    static string HornetDiagnostics(string[] f) {
+        uint alarms=Number(f[30],0x703f8);
+        if ((alarms&~0x703f8u)!=0) throw new FormatException("Invalid Hornet alarm mask");
+        uint emission=Number(f[27],100), filament=Number(f[28],2);
+        if (emission!=0 && emission!=4 && emission!=100) throw new FormatException("Invalid Hornet emission setting");
+        var items=new System.Collections.Generic.List<string>();
+        string[] warnings={"Emission control failure","Broken filament","Degas failure","Overpressure",
+            "Ion current failure","Filament overvoltage","Filament overpower"};
+        for(int i=0;i<warnings.Length;i++) if((alarms&(1u<<(i+3)))!=0) items.Add(warnings[i]);
+        if((alarms&0x10000)!=0) items.Add("Filament start unconfirmed");
+        if((alarms&0x20000)!=0) items.Add("Safety feedback lost");
+        if((alarms&0x40000)!=0) items.Add("IG configuration outside permitted profile");
+        if (f[26]=="-") items.Add("Hornet status unavailable");
+        else {
+            uint status=Number(f[26],65535);
+            if((status&1)!=0) items.Add("Degas active");
+            if((status&0x400)!=0) items.Add("Dual convection control");
+            if((status&0x800)!=0) items.Add("Front-panel control");
+            if((status&0x1000)!=0) items.Add("Quick vent enabled");
+            if(alarms==0) items.Add("No reported faults");
+            items.Add("Status 0x"+status.ToString("X4",Inv));
+        }
+        if (emission!=0) items.Add(emission==100?"100 uA":"4 mA");
+        if (filament!=0) items.Add("Filament "+filament);
+        if (f[29]!="-") items.Add("100 uA trip "+GaugePressure(f[29],"IG",0.05));
+        return string.Join(" / ",items.ToArray());
     }
     static void Record(string[] row,string[] fields) {
         string directory=Environment.GetEnvironmentVariable("MAIZE_LOG_DIRECTORY");
@@ -69,13 +98,13 @@ internal static class Telemetry {
         }
     }
     static string[] Decode(string wire,string nonce,string address,string previous,string protocol) {
-        bool bench=address==BenchAddress, extended=protocol=="MAIZE4";
+        bool bench=address==BenchAddress, diagnostics=protocol=="MAIZE5", extended=diagnostics || protocol=="MAIZE4";
         string[] f=wire.Split(',');
-        if (f.Length!=(extended?24:18) || f[0]!=protocol || f[1]!=nonce)
+        if (f.Length!=(diagnostics?33:extended?24:18) || f[0]!=protocol || f[1]!=nonce)
             throw new FormatException("Controller protocol or transaction mismatch");
         uint seq=Number(f[2],uint.MaxValue), ms=Number(f[3],uint.MaxValue);
         uint age=Number(f[16],uint.MaxValue), known=Number(f[17],15);
-        uint mode=Number(f[4],3), stage=Number(f[5],bench || extended ? 11u : 8u);
+        uint mode=Number(f[4],3), stage=Number(f[5],diagnostics?12u:bench || extended?11u:8u);
         uint selectors=Number(f[6],15), positions=Number(f[7],255);
         for(int i=0;i<2;i++) {
             uint bit=1u<<i;
@@ -84,8 +113,9 @@ internal static class Telemetry {
                 throw new FormatException("Valve indication inconsistent with physical selector");
         }
         Number(f[8],15); Number(f[9],16383);
-        Number(f[10],31); Number(f[11],511); Number(f[12],int.MaxValue);
-        Number(f[13],int.MaxValue); Number(f[14],15);
+        Number(f[10],extended?63u:31u); Number(f[11],511); Number(f[12],int.MaxValue);
+        uint latched=Number(f[13],int.MaxValue);
+        Number(f[14],15);
         string pressure="Unavailable", cgDisplay="Unavailable", igDisplay="Unavailable";
         string igLamp="0", igStatus="IG status unavailable";
         string[] sources={"Unknown","CG1","CG2","IG"};
@@ -100,7 +130,7 @@ internal static class Telemetry {
             string[] cg={GaugePressure(f[18],"CG1",1000),GaugePressure(f[19],"CG2",1000)};
             int page=(int)(DateTime.UtcNow.Ticks/(1500*TimeSpan.TicksPerMillisecond)%2);
             cgDisplay=cg[page].StartsWith("NO ") ? cg[page] : sources[page+1]+"   "+cg[page];
-            uint feedback=Number(f[21],2), state=Number(f[23],9);
+            uint feedback=Number(f[21],2), state=Number(f[23],diagnostics?10u:9u);
             string measured=GaugePressure(f[20],"IG",0.05);
             igLamp=feedback==2 ? "1" : "0";
             igDisplay=feedback==2 ? measured : state==2 ? "Starting" : feedback==1 ? "OFF" : "Unavailable";
@@ -127,9 +157,29 @@ internal static class Telemetry {
         string outText=open.Count==0?"All opening outputs off":string.Join(", ",open.ToArray());
         bool sequence=stage>=2 && stage<=7 || stage>=10;
         string stateText=Modes[mode]+"   /   "+(mode==1 && sequence ? "AUTO - " : "")+Stages[stage];
+        string hornet="Hornet status unavailable", guidance="", refusal="0";
+        uint shownSelectorQuality=known;
+        if (diagnostics) {
+            uint rackMode=Number(f[24],4), isolating=Number(f[25],1), needsRouting=Number(f[32],1);
+            if (rackMode<4) {
+                stateText=RackModes[rackMode]+" / "+(stage==1 || sequence?"Armed":"Disarmed");
+                if (sequence) stateText+=" / "+Stages[stage];
+                shownSelectorQuality=0; // A momentary contact has no maintained lever position.
+            }
+            hornet=HornetDiagnostics(f);
+            Number(f[31],uint.MaxValue);
+            refusal=f[31];
+            if (isolating!=0) guidance=rackMode==3 ? "Check the mode selector." :
+                "Mode change. Waiting for all valves CLOSED and filament OFF.";
+            else if (needsRouting!=0) { guidance="Restore process routing before starting an automatic sequence."; refusal="0"; }
+            else if (rackMode<4 && !sequence && stage!=1) guidance=latched!=0 ?
+                "Clear the interlocks and confirm valve closure. Press Arm / Reset once to arm." : stage==9 ?
+                "Stopped by operator. Confirm closure, release the switches and press Arm / Reset." :
+                "Release the requests and press Arm / Reset at the rack.";
+        }
         var row=new[] { memory,bench?"Online   /   UNO R3 BENCH":"Online   /   "+address,stateText,pressure,
-            f[8],f[7],f[9],f[10],f[11],f[13],f[12],"1",outText,f[6],f[17],lampPositions.ToString(Inv),
-            cgDisplay,igDisplay,igLamp,igStatus };
+            f[8],f[7],f[9],f[10],f[11],f[13],f[12],"1",outText,f[6],shownSelectorQuality.ToString(Inv),lampPositions.ToString(Inv),
+            cgDisplay,igDisplay,igLamp,igStatus,hornet,guidance,refusal };
         Record(row,f);
         return row;
     }
@@ -139,7 +189,7 @@ internal static class Telemetry {
         socket.Send(query,query.Length);
         IPEndPoint peer=null;
         byte[] data=socket.Receive(ref peer);
-        if(data.Length>255) throw new FormatException("Oversized controller reply");
+        if(data.Length>(protocol=="MAIZE5"?319:255)) throw new FormatException("Oversized controller reply");
         return Decode(Encoding.ASCII.GetString(data),nonce,address,previous,protocol);
     }
 
@@ -152,10 +202,10 @@ internal static class Telemetry {
             !IPAddress.TryParse(address,out ip) || ip.ToString()!=address ||
             ip.GetAddressBytes()[0]==0 || ip.GetAddressBytes()[0]>=224)
             return Offline("","Invalid IPv4 address in Opta.address");
-        if(!bench) using(var socket=new UdpClient(AddressFamily.InterNetwork)) {
+        if(!bench) foreach(string protocol in new[] { "MAIZE5", "MAIZE4" }) using(var socket=new UdpClient(AddressFamily.InterNetwork)) {
             socket.Client.ReceiveTimeout=225;
             socket.Connect(ip,Port);
-            try { return Query(socket,"MAIZE4",address,previous); }
+            try { return Query(socket,protocol,address,previous); }
             catch(SocketException e) { if(e.SocketErrorCode!=SocketError.TimedOut) throw; }
         }
         using(var socket=new UdpClient(AddressFamily.InterNetwork)) {

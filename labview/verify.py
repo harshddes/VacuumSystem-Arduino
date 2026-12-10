@@ -17,7 +17,7 @@ FW=ROOT/"firmware/OptaTelemetry"
 
 def compile_controller(directory):
     # Exercise the actual controller with non-deployable unit-test limits.
-    for src in ("PermissionRules.h","Controller.h","IonGauge.h","Hornet.h"):
+    for src in ("PermissionRules.h","Controller.h","EstClock.h","IonGauge.h","Hornet.h","FaultHistory.h"):
         shutil.copy(FW/src,directory/src)
     fixture=(FW/"Installation.h").read_text()
     values={"autoPathQualified":"true","travelOpenMs":"60","travelCloseMs":"60",
@@ -42,7 +42,7 @@ def transport(directory):
         env=dict(os.environ,MAIZE_LOG_DIRECTORY=str(directory/"logs"))
         p=subprocess.run([str(exe)],input=memory,text=True,capture_output=True,check=True,timeout=5,env=env)
         row=p.stdout.split("|")
-        assert len(row)==20,row
+        assert len(row)==23,row
         return row
     def frame(nonce,seq,**override):
         fields=["MAIZE3",nonce,seq,seq*20,1,1,1,86,1,16351,31,0,0,0,1,"0.0004",120,15]
@@ -58,6 +58,8 @@ def transport(directory):
         server.settimeout(5)
         def answer():
             for case in cases:
+                query,peer=server.recvfrom(128)
+                assert re.fullmatch(rb"MAIZE5 R ([a-f0-9]{8})\n",query)
                 query,peer=server.recvfrom(128)
                 assert re.fullmatch(rb"MAIZE4 R ([a-f0-9]{8})\n",query)
                 query,peer=server.recvfrom(128)
@@ -86,22 +88,34 @@ def transport(directory):
         server.bind(("127.0.0.1",44820))
         server.settimeout(5)
         def gauges_reply():
-            for seq,feedback,source,state,ig in ((20,2,3,3,"0.000073"),(21,1,1,2,"-")):
+            for seq,feedback,source,state,ig in ((20,2,3,3,"0.000073"),(21,1,1,2,"-"),(22,1,1,1,"-")):
                 query,peer=server.recvfrom(128)
-                match=re.fullmatch(rb"MAIZE4 R ([a-f0-9]{8})\n",query)
+                protocol="MAIZE4" if seq==21 else "MAIZE5"
+                if protocol=="MAIZE4":
+                    assert re.fullmatch(rb"MAIZE5 R ([a-f0-9]{8})\n",query)
+                    query,peer=server.recvfrom(128)
+                match=re.fullmatch(protocol.encode()+rb" R ([a-f0-9]{8})\n",query)
                 assert match
                 line=frame(match[1].decode(),seq,**{"5":11 if seq==20 else 4,"14":8 if seq==20 else 4,
                          "15":ig if feedback==2 else "0.001","7":149 if seq==20 else 101,"6":0})
+                if seq==22:
+                    line=frame(match[1].decode(),seq,**{"5":9,"6":0,"7":85,"8":0,"14":0})
                 suffix=",0.001,NC,{},{},{},{}".format(ig,feedback,source,state)
-                server.sendto((line.replace("MAIZE3,","MAIZE4,",1)+suffix).encode(),peer)
+                if protocol=="MAIZE5":
+                    suffix+=",1,0,4098,100,1,0.05,0,0,0"
+                server.sendto((line.replace("MAIZE3,",protocol+",",1)+suffix).encode(),peer)
         t=threading.Thread(target=gauges_reply,daemon=True);t.start()
         high_vacuum=scan()
         warming=scan(high_vacuum[0])
+        stopped=scan(warming[0])
         t.join(5)
         assert not t.is_alive()
     assert high_vacuum[2].endswith("Cryo high vacuum") and high_vacuum[17:20]==["7.3E-05 Torr","1","ON"]
     assert high_vacuum[16] in ("CG1   0.001 Torr","NO CG2")
+    assert high_vacuum[2].startswith("Maintenance / Armed") and high_vacuum[14]=="0" and "Quick vent enabled" in high_vacuum[20]
+    assert "100 uA trip" in high_vacuum[20] and "Filament 1" in high_vacuum[20]
     assert warming[17:20]==["Starting","0","Starting filament"]
+    assert stopped[2]=="Maintenance / Disarmed" and "Stopped by operator" in stopped[21]
     (directory/"Opta.address").write_text("uno")
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as server:
         server.bind(("127.0.0.1",44820))

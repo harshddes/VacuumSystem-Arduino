@@ -4,7 +4,7 @@ Open **MAIZE Vacuum.lvproj** in desktop LabVIEW. Under **My Computer**, open **M
 
 To operate the panel without a board, open the separate [MAIZE Offline project](offline/MAIZE%20Offline.lvproj). Its [offline controls and exercises](offline/README.md) cover manual requests, pumpdown, venting and fault recovery.
 
-Each live LabVIEW lever reads its physical selector. The four valve lamps show **red for OPEN**, **green for CLOSED**, and **grey for unknown or contradictory gate position**. Roughing and Let-up lamps show the opening commands in both modes. Loss of telemetry clears all four indications. See the [replacement faceplate layout](MAIZE_Front_Panel_Opta.svg) and the [offline console](offline/README.md).
+The four valve lamps show **red for OPEN**, **green for CLOSED**, and **grey for unknown or contradictory gate position**. Roughing and Let-up lamps show the opening commands. Turbo and Cryo show actual gate feedback. The original maintained-selector bench build also displays the physical lever position. Loss of telemetry clears all four indications. [Replacement faceplate](MAIZE_Front_Panel_Opta.svg), [offline console](offline/README.md)
 
 | Rack position | Valve | Source of the lamp |
 |---|---|---|
@@ -15,7 +15,7 @@ Each live LabVIEW lever reads its physical selector. The four valve lamps show *
 
 A gate with both contacts active shows **CONFLICT**. A gate between endpoints shows **UNKNOWN**. The controller allows an interval between contacts during movement and trips if a gate misses its deadline. **Opening outputs** identifies the commands the Opta issued and any manual requests it inhibited.
 
-The **CG pressure** readout alternates CG1 and CG2 from the same Hornet about every 1.5 seconds. A channel reported disconnected appears as **NO CG1** or **NO CG2**. **IG pressure** and the green **IG** lamp use Hornet pressure and filament feedback. The live controls use the rack IG pushbutton. The offline console has an **IG On / Off** button that runs the same command logic with modeled readings.
+The **CG pressure** readout alternates CG1 and CG2 from the same Hornet about every 1.5 seconds. A channel reported disconnected appears as **NO CG1** or **NO CG2**. **IG pressure** and the green **IG** lamp use Hornet pressure and filament feedback. **Hornet diagnostics** shows the reported faults, operating flags, emission setting, filament selection and 100 µA pressure trip setting. The rack has a local **IG On / Off** pushbutton. The offline v2 button runs the same command logic with modeled readings.
 
 ## Test with an Arduino Uno R3
 
@@ -46,6 +46,8 @@ Press **Ctrl+C** in the launcher to release the COM port. The bench uses its own
 
 ## Operating logic
 
+The following maintained-selector description applies to the original console and the Uno bench. For the spring-return controller, see [the v2 operating controls](offline/README.md#version-2) and [the spring-return design](../development/05-rules.md#spring-return-controller).
+
 The physical MANUAL/OFF/AUTO selector chooses the source of requests. A fresh ARM edge with neutral requests and closed valves arms the controller. With closure, pressure and roughing permits satisfied, PUMPDOWN can start the automatic sequence from armed MANUAL or AUTO. Manual OPEN requests while the sequence owns the valves abort it and latch a conflict. CLOSE/STOP takes priority. Changing mode cancels openings. After a protective trip, return requests to neutral, correct the failing conditions and close the gates. One ARM/RESET press acknowledges the latch and a subsequent press arms the system. Holding a selector through recovery cannot restart motion. See the [operating design](../development/05-rules.md) for the complete sequence rules.
 
 | Opening | Required conditions in addition to healthy common interlocks |
@@ -61,7 +63,7 @@ Automatic pumpdown uses Roughing, then Turbo, then Cryo. Cryo opens after cold-r
 
 ## Replacement wiring and field release
 
-This schedule follows the replacement panel. The controls are four black CLOSE/OPEN valve selectors, a black MANUAL/OFF/AUTO selector, four round action buttons, a green 24 V power indicator and a red 24 V latched fault indicator. The Widgetlords VP-EC-RDU-MINI is the local 20 × 4 character display. Verify field identity, polarity and actuator response before enabling the corresponding group in [Installation.h](firmware/OptaTelemetry/Installation.h).
+The table lists the current terminal assignments and the original maintained-selector inputs. The replacement faceplate uses the spring-return controls below and a Widgetlords VP-EC-RDU-MINI 20 × 4 character display. Verify terminal identity, polarity and actuator response before enabling an input or output group. [Installation settings](firmware/OptaTelemetry/Installation.h)
 
 | Terminals | Assignment |
 |---|---|
@@ -81,17 +83,51 @@ The as-delivered sketch holds actuator commands inhibited. The actuator adapter 
 
 The numerical process settings remain unset. Commission the Hornet's firmware and Torr mode, identify which CG measures the chamber, prove the CG/IG overlap and IG ON/OFF replies, and qualify the 100 µA digital input mode and de-energized response before enabling control. The installed 3351-100 firmware has bench CG evidence. The IG interface and thresholds still require rack acceptance. [Configuration record](../development/interfaces/configuration-record.json), [bench field record](../development/bench-prep/06-field-holds.md)
 
+### Spring-return panel
+
+The Opta reads separate OPEN and CLOSE contacts from four **(ON)-OFF-(ON)** switches. Its operating controls are the **Normal / Maintenance** key, **Arm / Reset**, **Close / Stop**, **Pumpdown**, **IG On / Off** and the momentary valve switches. In Normal, **Let-up OPEN** starts a guarded vent. The Opta can read a second digital expansion at inputs 25–40. Assign unique verified terminals to `selectorClose`, `normalContact`, and `maintenanceContact`, and configure `modeIsolationMs` for all CLOSED and filament-OFF proofs to arrive. [Installation settings](firmware/OptaTelemetry/Installation.h)
+
+**Maintenance** supports pumpdown, guarded vent and manual takeover. Manual valve commands can operate any combination. Tap **Let-up OPEN** and release before five seconds to open only Let-up after filament OFF is proved. Hold OPEN for five seconds to request a guarded vent. The Opta times the sustained OPEN input from the spring-return switch. The other valve commands remain in effect during a manual Let-up opening. A mode transition drops all valve openings and the IG enable, waits for physical gate CLOSED feedback, qualified Roughing/Let-up close intervals and filament-OFF proof, then requires a fresh **Arm / Reset** press. A single press also clears a recovered trip and arms the rack when closure and the other arm conditions pass. [Controller design](../development/05-rules.md#spring-return-controller)
+
+Dry and oil-sealed Roughing use the same interlock in Normal and in automatic sequences. The chamber Roughing valve must be isolated before either high-vacuum gate opens, and a Roughing opening requires both gates CLOSED. Roughing closure uses the de-energized opening output and verified mechanical closing interval. The Turbo's required backing path stays available independently of the chamber Roughing valve. Confirm the plumbing and backing-ready signal if the same pump serves both paths. Use `allowedPumpMasks` for independently qualified combinations and configure `autoTurboCrossoverTorr` and the gate pressure limits from the rack's field record. [Pump and plumbing record](../development/07-machines.md), [Varian Turbo-V 250 manual](https://www.idealvac.com/files/manualsII/Varian_V250_Turbo_Pump.pdf)
+
+### Hornet IG control
+
+InstruTech specifies a 100 µA IG range up to **50 mTorr** and a factory overpressure shutoff of **1 mTorr** at 4 mA. These limits describe the instrument. The offline chamber uses **1 mTorr to start** and **2 mTorr to stop** in a 100 µA profile. Qualify the chamber CG, its usable floor and the actual settings before releasing the function. The Opta requires a fresh, valid chamber CG, full status, a 100 µA setting and a compatible reported overpressure limit. The manual button can inhibit automatic re-start until the operator enables it again. A gauge fault or loss of safety feedback removes enable. A failed start or gauge fault requires a new IG request after recovery. [IGM402 datasheet](https://www.instrutechinc.com/media/15/download/IGM402%20Hornet%20Hot%20Cathode_Data_Sheet.pdf?v=1), [IGM402 manual, §§ 5.7 and 8.2](https://www.instrutechinc.com/media/16/download/IGM402%20Hornet%20Hot%20Cathode_User%20Manual.pdf?v=1)
+
+The Opta polls pressures, both control-status bytes (`0x1C`), emission, filament selection and 100 µA overpressure over read-only RS-485. The IG enable uses the isolated Q3 digital path and filament OFF proof uses `filamentOff` plus fresh Hornet feedback. Verify `hornetStatusVerified` against the installed module, retain the hardwired OFF path and verify that the emission input is fixed at 100 µA. Gauge readings and warnings outside the documented binary fields are available at the Hornet itself. [IGM402 manual, §§ 3.3.2 and 8.2](https://www.instrutechinc.com/media/16/download/IGM402%20Hornet%20Hot%20Cathode_User%20Manual.pdf?v=1)
+
+### Turbo drive and Cryo regeneration
+
+The faceplate reserves a removable blank for the eventual Turbo drive adapter. Keep motor start, stop, speed and fault control at the drive. The Opta uses the isolated at-speed and backing-ready signals to permit the Turbo chamber gate. Match any future remote adapter to the installed controller's pinout, signal ratings and command priority. The Varian Turbo-V 250 and Agilent TwisTorr 305 FS expose different remote interfaces. [Replacement faceplate](MAIZE_Front_Panel_Opta.svg), [Varian Turbo-V 250 controller](https://www.idealvac.com/files/manualsII/Varian_V250_Controller.pdf), [Agilent TwisTorr 305 FS Remote Controller](https://www.agilent.com/cs/library/usermanuals/public/TwisTorr%20305%20FS%20Remote%20Controller.pdf#page=184)
+
+For Cryo regeneration, pause chamber operation and verify the chamber valves CLOSED and the filament OFF. Use the installed Cryo pump's approved pump-side purge, relief and roughing arrangement. Reestablish pump readiness and normal process routing before arming. [CTI Cryo-Torr installation and service manual, § 6](https://www.artisantg.com/info/Brooks_CTI_Cryogenics_Cryo_Torr_7_Manual_2020221121146.pdf#page=41)
+
+### Opta WiFi clock
+
+The Opta WiFi (AFX00002) has an onboard RTC with typical backup retention of about 10 days at 25°C. The firmware converts UTC to fixed EST (UTC−05:00) and triggers the 21:00 cutoff locally. Once set, timekeeping and cutoff work with the board powered and its network disconnected. After a longer outage the clock can need resynchronization. With no usable time, the controller isolates Cryo in automatic operation and continues on Turbo when its permits are healthy. [Arduino Opta WiFi specifications](https://store.arduino.cc/products/opta-wifi), [Arduino Opta datasheet](https://docs.arduino.cc/resources/datasheets/AFX00001-AFX00002-AFX00003-datasheet.pdf)
+
+Set `timeServer` to the site's NTP server for automatic UTC sync at startup and every 30 minutes after a successful reply. A blank `timeWifiSsid` uses the Opta's Ethernet interface. For a WPA2-Personal network, fill in `timeWifiSsid` and `timeWifiPassphrase` in the site configuration. The background service retries failed syncs each minute. To set time locally while the spring-return controller is disarmed, send `TIME <Unix seconds in UTC>` with a newline in USB Serial Monitor. The command below reports the Opta's clock and history status. Verify both with a power cycle that removes cabinet power and USB power. [Arduino RTC and NTP example](https://docs.arduino.cc/tutorials/opta/user-manual#real-time-clock-rtc)
+
 ### Supply and coil protection
 
 The proposed 120 V Humphrey coil feed uses a supplemental **1 A, 250 VAC, time-delay ceramic 5 × 20 mm fuse** on its line conductor, with the independent lab inhibit in series. Buy one working fuse and one spare plus one holder if the cabinet lacks them. The existing fuse specification is Littelfuse 0215001.MXP. The [0215001.HXP](https://www.tme.com/us/en-us/details/0215001.hxp/fuses-5x20mm-time-lag/littelfuse/) is the same electrical rating in a different package quantity. The planned internal holder is the [01500274Z](https://www.tme.com/us/en-us/details/01500274z/fuseholders-for-cable/littelfuse/). Check coil inrush, wire sizes, available fault current and upstream branch protection against the lab's cabinet drawing.
 
 The [HDR-60-24](https://www.meanwell.com/Upload/PDF/HDR-60/HDR-60-SPEC.PDF) has a separate AC input feed with its own protection sizing. Mean Well specifies 30 A typical cold-start inrush at 115 VAC. Size the 24 V outgoing protection against the installed wiring and loads and verify that a branch fault clears with the supply's current limiting. The NC **CLOSE/STOP** contact goes to the controller as an operating stop. The independent lab inhibit removes the coil feed directly.
 
+### Closure on loss of power or air
+
+The outage design is closure-only. The spring-return panel contacts and Opta need power to issue powered commands. With control or coil power absent, the actuators must close through their verified de-energized hardware behavior. A single-solenoid spring-return pilot may direct retained air to close a double-acting valve. A latching pilot can instead hold the last position. A spring-return pilot alone cannot close a cylinder that has lost the air it needs. Match the de-energized ports, actuator and valve differential rating on each installed assembly. Where closure depends on stored air, qualify the isolated reserve for all simultaneous closures at the minimum available pressure. [Humphrey pilot specifications](https://www.humphrey-products.com/products/root/t0624e11205060), [VAT example of standard and latching pilot behavior](https://www.vatgroup.com/uploads/downloads/file/108_UHV_Gate_Valve_10838_UE44_Manual-278727eb.pdf#page=6)
+
+On an isolated bench fixture, test coil-only power loss, control-only loss, complete outage, air loss and combined power and air loss. Record each valve's actual final position and closing time and prove the IG turns off. Verify that restoring utilities leaves all opening relays off until a fresh Arm press, including with an OPEN request held during restart. The existing record has one approximately 6.8 s coil-off closure and intermittent CLOSED feedback. The other outage cases and mechanical closure guarantees require field verification. [MAIZE field hold record](../development/bench-prep/06-field-holds.md)
+
 ## Ethernet and records
 
 The matching Opta firmware and [Opta.address](Opta.address) use **192.168.10.42** on the proposed local Ethernet segment. Set the PC-side address file to the actual controller address when installed. The native VI invokes the supplied Windows helper **MAIZE.Telemetry.exe** from its own directory. The application uses read-only UDP on port **44820**. No Opta-specific LabVIEW driver is needed.
 
-MAIZE4 adds individual CG1, CG2 and IG readings, filament feedback and the qualified chamber pressure source. The helper can still read MAIZE3 frames and the Uno bench. A timeout, stalled sample or rejected packet clears the display. Daily CSV files under **%LOCALAPPDATA%\MAIZE Vacuum\Logs** record the selected pressure and controller sample. An acquisition failure records empty measurements. The controller enforces interlocks independently of recording.
+MAIZE5 reports rack mode, isolation status, refused requests and Hornet diagnostics along with the MAIZE4 CG1, CG2 and IG readings. The helper supports MAIZE4, MAIZE3 and the Uno bench. A timeout, stalled sample or rejected packet clears the display. Daily CSV files under **%LOCALAPPDATA%\MAIZE Vacuum\Logs** record the selected pressure and controller sample. An acquisition failure records empty measurements. The controller enforces interlocks independently of recording.
+
+The Opta retains the five most recent events, including Hornet faults, and the operator's IG OFF selection in `maize-faults-v2.bin` on QSPI partition 4 when it has a usable LittleFS volume. The firmware imports the previous history file and uses a background write to replace the last committed snapshot. A flash error keeps the active history in RAM and appears in diagnostics. From a service PC on the Opta's network, run `powershell -File .\labview\Read-OptaFaults.ps1` for the clock, storage status, timestamps and causes. Add `-Address <Opta IP>` to override `Opta.address`. [Arduino Opta flash partition map](https://docs.arduino.cc/tutorials/opta/memory-partitioning/), [LittleFS file guarantees](https://github.com/littlefs-project/littlefs/blob/master/README.md)
 
 ## Build and verification
 

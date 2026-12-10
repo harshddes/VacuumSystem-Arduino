@@ -17,6 +17,7 @@ WORK = Path(tempfile.mkdtemp(prefix="maize-native-"))
 U32 = "uint32"
 VALVES = ["Roughing valve", "Let-up valve", "Turbo gate valve", "Cryo gate valve"]
 REQUESTS = ["Roughing OPEN", "Let-up OPEN", "Turbo OPEN", "Cryo OPEN"]
+CLOSE_REQUESTS = [name.replace(" OPEN", " CLOSE") for name in REQUESTS]
 PANEL_BUTTONS = {
     "Arm / Reset": ("003B86C2", "00255783"),
     "Pumpdown": ("00F5F6F7", "00B1C3D0"),
@@ -67,6 +68,16 @@ ALARMS = [
     "Automatic valve sequence unqualified for this installation.",
     "Opening inhibited. Release requests and arm at the rack.",
 ]
+V2_ALARMS = {
+    4: "Panel input unavailable.",
+    5: "Mode selector unavailable.",
+    10: "Valve opening requests conflict with the sequence.",
+    11: "Conflicting sequence requests.",
+    24: "Pump-path combination unavailable. Isolate Roughing from the Turbo and Cryo gates.",
+    29: "Automatic sequence requires field qualification.",
+    30: "Opening inhibited. Use Arm / Reset.",
+    31: "Pumpdown blocked. Wait until all valves are closed.",
+}
 
 class Diagram:
     def __init__(self, name, description, directory=OUT):
@@ -115,25 +126,32 @@ class Diagram:
         lvheap.rebuild(main,str(self.directory/(self.name+".vi")))
         print("Built",self.name,flush=True)
 
+def permission_formula(d,pins):
+    code=(OUT/"firmware/OptaTelemetry/PermissionRules.h").read_text()
+    return d.node("Formula Node",pins,"alarms",text="uInt32 alarms;\n"+code)
+
 def permissions():
     d=Diagram("Vacuum permissions","Opening permission checks shared with the local Opta.")
     pins=[(v,d.value(v,U32,0,i)) for i,v in enumerate(["attempt","pos","status","site","events"])]
-    code=(OUT/"firmware/OptaTelemetry/PermissionRules.h").read_text()
-    val=d.node("Formula Node",pins,"alarms",text="uInt32 alarms;\n"+code)
-    d.indicator("alarms",U32,val,15)
+    d.indicator("alarms",U32,permission_formula(d,pins),15)
     d.build()
 
-def messages():
-    d=Diagram("Interlock messages","Decode every set permissive or fault bit in priority order.")
+def messages(v2=False):
+    name="Offline interlock messages v2" if v2 else "Interlock messages"
+    d=Diagram(name,"Decode every set permissive or fault bit in priority order.",OFFLINE if v2 else OUT)
     w=d.value("Fault bits",U32,0,0)
     zero=d.value("Zero",U32,0)
     enabled=[]
-    for i in range(len(ALARMS)):
+    labels=[V2_ALARMS.get(i,msg) if v2 else msg for i,msg in enumerate(ALARMS)]
+    if not v2:
+        labels[5]=V2_ALARMS[5]
+    labels.append(V2_ALARMS[len(labels)])
+    for i in range(len(labels)):
         mask=d.value("Mask",U32,1<<i)
         hit=d.node("And",[("x",w),("y",mask)],"x .and. y?")
         enabled.append(d.node("Not Equal?",[("x",hit),("y",zero)],"x != y?"))
     blank=d.string("")
-    rows=[d.select(b,d.string(msg+"\n"),blank) for b,msg in zip(enabled,ALARMS)]
+    rows=[d.select(b,d.string(msg+"\n"),blank) for b,msg in zip(enabled,labels)]
     val=d.node("Concatenate Strings",[("string",s) for s in rows],"concatenated string")
     d.indicator("Messages","string",val,15)
     d.build()
@@ -193,26 +211,63 @@ if((known >> (shift/2)) & 1) {
     d.indicator("Lamp","picture",pic,15)
     d.build()
 
-def offline_inputs(d, last):
+def let_up_contact(d):
+    loop=d.parent
+    d.add("Control",_name=REQUESTS[1],type="bool",value="false",outputs="value:OUT.v")
+    timeout=d.value("Sample interval (ms)","int32",200)
+    event=d.add("Structure",_name="Event Structure",timeoutin=timeout)
+    for selector in ('Timeout',f'"{REQUESTS[1]}": Value Change'):
+        d.parent=event
+        d.parent=d.add("CaseFrame",selector=selector)
+        if selector=="Timeout":
+            when=d.node("Event Data Node",[],"Time",fields="Time")
+            action=d.value("No change",U32,0)
+        else:
+            when,down=d.multi("Event Data Node",[],["Time","NewVal"],fields="Time,NewVal")
+            action=d.select(down,d.value("Pressed",U32,1),d.value("Released",U32,2))
+        d.add("Tunnel",_id="Out contact",inputs="in:"+action)
+        d.add("Tunnel",_id="Out time",inputs="in:"+when)
+    d.parent=event
+    contact=d.add("Tunnel",_id="Out contact",outputs="out:OUT.v").get("uid")+".v"
+    time=d.add("Tunnel",_id="Out time",outputs="out:OUT.v").get("uid")+".v"
+    d.parent=loop
+    return contact,time
+
+def offline_inputs(d, last, v2=False):
+    controls=dict(enumerate([*REQUESTS, "Arm / Reset", "Pumpdown", "Vent Start", "Close / Stop", "IG On / Off"]))
+    if v2:
+        del controls[1]  # Let-up OPEN supplies timed press and release events.
+        del controls[6]
+        controls.update(enumerate(CLOSE_REQUESTS,9))
     buttons=[]
-    for name in [*REQUESTS, "Arm / Reset", "Pumpdown", "Vent Start", "Close / Stop", "IG On / Off"]:
-        momentary={"style":"latched"} if name not in REQUESTS else {}
+    for bit,name in controls.items():
+        momentary={"style":"latched"} if v2 or name not in REQUESTS else {}
         item=d.add("Control",_name=name,type="bool",value="false",outputs="value:OUT.v",**momentary)
-        buttons.append(item.get("uid")+".v")
-    values=[d.select(v,d.value("Bit",U32,1<<i),d.value("Clear",U32,0)) for i,v in enumerate(buttons)]
+        buttons.append((bit,item.get("uid")+".v"))
+    values=[d.select(v,d.value("Bit",U32,1<<bit),d.value("Clear",U32,0)) for bit,v in buttons]
     terms=[(f"b{i}",v) for i,v in enumerate(values)]
     flags=d.node("Formula Node",terms,"flags",text="uInt32 flags;\nflags="+ "+".join(n for n,_ in terms)+";")
-    # The first enum item is already the default. Leave its serialized DefaultData absent.
-    mode=d.add("Control",_name="Mode",type="uint16{OFF,MANUAL,AUTO}",outputs="value:OUT.v").get("uid")+".v"
-    fault=d.add("Control",_name="Test condition",type="uint16{"+",".join(FAULTS)+"}",value="0",
+    if v2:
+        mode=d.add("Control",_name="Rack selector",type="uint16{Normal,Maintenance}",outputs="value:OUT.v").get("uid")+".v"
+        contact,time=let_up_contact(d)
+    else:
+        # The first enum item is already the default. Leave its serialized DefaultData absent.
+        mode=d.add("Control",_name="Mode",type="uint16{OFF,MANUAL,AUTO}",outputs="value:OUT.v").get("uid")+".v"
+    faults=FAULTS + ["Clock unavailable","Mode selection lost","Hornet overpressure","Hornet filament fault",
+                    "Hornet status unavailable","Control power lost"] if v2 else FAULTS
+    fault=d.add("Control",_name="Test condition",type="uint16{"+",".join(faults)+"}",value="0",
                 outputs="value:OUT.v").get("uid")+".v"
     fmt=lambda v:d.node("Number To Decimal String",[("number",v)],"decimal integer string")
-    parts=(fmt(flags),d.string(" "),fmt(mode),d.string(" "),fmt(fault),d.string(" "),last)
+    parts=[fmt(flags),d.string(" "),fmt(mode),d.string(" "),fmt(fault),d.string(" ")]
+    if v2:
+        parts.extend([fmt(contact),d.string(" "),fmt(time),d.string(" ")])
+    parts.append(last)
     return d.node("Concatenate Strings",[("string",v) for v in parts],"concatenated string")
 
-def panel(offline=False):
+def panel(offline=False,v2=False):
     if offline:
-        d=Diagram("MAIZE Offline Console","Offline MAIZE operator console with modeled equipment and the shared controller.",OFFLINE)
+        name="MAIZE Offline Console v2" if v2 else "MAIZE Offline Console"
+        d=Diagram(name,"Offline MAIZE operator console with modeled equipment and the shared controller.",OFFLINE)
     else:
         d=Diagram("MAIZE Vacuum Console","MAIZE vacuum rack. Four read-only valve lamps and the local controller interlocks.")
     memory=d.string("")
@@ -224,16 +279,16 @@ def panel(offline=False):
     d.parent=loop
     vp=d.node("Current VI's Path",[],"path")
     folder=d.node("Strip Path",[("path",vp)],"stripped path")
-    program="MAIZE.Offline.exe" if offline else "MAIZE.Telemetry.exe"
+    program="MAIZE.Offline.v2.exe" if v2 else "MAIZE.Offline.exe" if offline else "MAIZE.Telemetry.exe"
     exe=d.node("Build Path",[("base path",folder),("name or relative path",d.string(program))],"appended path")
     path=d.node("Path To String",[("path",exe)],"string")
     q=d.string('"')
     cmd=d.node("Concatenate Strings",[("string",v) for v in (q,path,q)],"concatenated string")
-    request=offline_inputs(d,last) if offline else last
+    request=offline_inputs(d,last,v2) if offline else last
     text=d.node("System Exec.vi",[("command line",cmd),("standard input",request),("working directory",folder)],"standard output","Call")
     ar=d.node("Spreadsheet String To Array",[("delimiter (Tab)",d.string("|")),("spreadsheet string",text),
         ("array type (2D Dbl)",d.value("Strings","array{string}","[]")),("format string",d.string("%s"))],"array")
-    field_count=20
+    field_count=35 if v2 else 20 if offline else 23
     f=d.multi("Index Array",[("array",ar)]+[("index","")]*field_count,["element"]*field_count)
     d.parent=register
     d.add("Right",inputs="value:"+f[0],outputs="value:OUT.v")
@@ -242,31 +297,60 @@ def panel(offline=False):
     num=[d.node("Decimal String To Number",[("string",s),("default (0L)",zero)],"number") for s in f[4:12]]
     attempt,pos,status,site,events,latched,controller,online=num
     valid=d.node("Not Equal?",[("x",online),("y",zero)],"x != y?")
-    alarm=d.node("Vacuum permissions.vi",list(zip(["attempt","pos","status","site","events"],num[:5])),"alarms","Call")
+    permission_inputs=list(zip(["attempt","pos","status","site","events"],num[:5]))
+    alarm=permission_formula(d,permission_inputs) if v2 else d.node("Vacuum permissions.vi",permission_inputs,"alarms","Call")
     def describe(w):
-        return d.node("Interlock messages.vi",[("Fault bits",w)],"Messages","Call")
+        decoder="Offline interlock messages v2.vi" if v2 else "Interlock messages.vi"
+        return d.node(decoder,[("Fault bits",w)],"Messages","Call")
     current=describe(alarm)
     mismatch=d.node("Not Equal?",[("x",alarm),("y",controller)],"x != y?")
     diff=d.select(mismatch,d.string("Controller and LabVIEW permission results differ.\n"),d.string(""))
-    current=d.select(d.node("Equal To 0?",[("x",alarm)],"x = 0?"),d.string("No active interlocks."),current)
+    no_interlocks=d.node("Empty String/Path?",[("string/path",current)],"empty?")
+    current=d.select(no_interlocks,d.string("No active interlocks."),current)
     current=d.node("Concatenate Strings",[("string",diff),("string",current)],"concatenated string")
     lat=d.select(d.node("Equal To 0?",[("x",latched)],"x = 0?"),d.string("None"),describe(latched))
     unavailable=d.string("No current controller sample.")
     def show(label,wire):
         d.indicator(label,"string",wire)
     empty=d.node("Empty String/Path?",[("string/path",f[1])],"empty?")
-    link_label="Model status" if offline else "Controller link"
+    link_label="Operator guidance" if v2 else "Model status" if offline else "Controller link"
     link_error="Model executable unavailable" if offline else "OFFLINE - Acquisition helper unavailable"
-    show(link_label,d.select(empty,d.string(link_error),f[1]))
+    message=f[1]
+    if v2 or not offline:
+        refused=d.node("Decimal String To Number",[("string",f[32 if v2 else 22]),("default (0L)",zero)],"number")
+        details=describe(refused)
+        has_details=d.node("Not Equal?",[("x",refused),("y",zero)],"x != y?")
+        refusal=d.node("Concatenate Strings",[("string",d.string("\nLast request refused. ")),("string",details)],
+                       "concatenated string")
+        combined=d.node("Concatenate Strings",[("string",message if v2 else f[21]),
+            ("string",d.select(has_details,refusal,d.string("")))],"concatenated string")
+        if v2:
+            message=combined
+        else:
+            show("Operator guidance",d.select(valid,combined,d.string("Unavailable")))
+    show(link_label,d.select(empty,d.string(link_error),message))
     show("Operating state",d.select(valid,f[2],d.string("Unknown")))
     show("CG pressure",d.select(valid,f[16],d.string("Unavailable")))
     show("IG pressure",d.select(valid,f[17],d.string("Unavailable")))
     ig=d.node("Decimal String To Number",[("string",f[18]),("default (0L)",zero)],"number")
     d.indicator("IG","bool",d.node("Not Equal?",[("x",ig),("y",zero)],"x != y?"))
     show("Filament status",d.select(valid,f[19],d.string("Unavailable")))
+    if v2 or not offline:
+        show("Hornet diagnostics",d.select(valid,f[34 if v2 else 20],d.string("Unavailable")))
     show("Opening outputs",d.select(valid,f[12],d.string("Unknown")))
     show("Active interlocks",d.select(valid,current,unavailable))
     show("Latched faults",d.select(valid,lat,unavailable))
+    if v2:
+        show("Clock (EST)",d.select(valid,f[20],d.string("Unavailable")))
+        show("Rack mode",d.select(valid,f[33],d.string("Unavailable")))
+        history=[]
+        for i in range(21,31,2):
+            cause=d.node("Decimal String To Number",[("string",f[i+1]),("default (0L)",zero)],"number")
+            line_end=d.select(d.node("Empty String/Path?",[("string/path",f[i])],"empty?"),d.string(""),d.string("\n"))
+            history.extend([f[i],describe(cause),line_end])
+        recent=d.node("Concatenate Strings",[("string",s) for s in history],"concatenated string")
+        empty=d.node("Empty String/Path?",[("string/path",recent)],"empty?")
+        show("Last 5 faults",d.select(valid,d.select(empty,d.string("None"),recent),unavailable))
     sel=d.node("Decimal String To Number",[("string",f[13]),("default (0L)",zero)],"number")
     quality=d.node("Decimal String To Number",[("string",f[14]),("default (0L)",zero)],"number")
     lamp_positions=d.node("Decimal String To Number",[("string",f[15]),("default (0L)",zero)],"number")
@@ -276,19 +360,30 @@ def panel(offline=False):
                        [("Position word",lamp_positions),("Bit offset",pin),("Physical selectors",sel),
                                               ("Selector quality",quality)],"Lamp","Call")
         d.indicator(name,"picture",picture)
-    d.node("Wait (ms)",[("milliseconds to wait",d.value("Scan interval",U32,200 if offline else 300))],"millisecond timer value")
+    if not v2:
+        d.node("Wait (ms)",[("milliseconds to wait",d.value("Scan interval",U32,200 if offline else 300))],"millisecond timer value")
     stop=d.add("Control",_name="End session",type="bool",style="latched",value="false",outputs="value:OUT.v")
     d.add("Condition",inputs="value:"+stop.get("uid")+".v",value="stop")
-    d.build(lambda c:layout(c,offline))
+    d.build(lambda c:layout(c,offline,v2))
 
-def layout(c,offline=False):
+def layout(c,offline=False,v2=False):
     from struct import pack
     def place(name,x,y,w,h):
         o=c.fp_info[name][2].find("ddo")
         parts=o.findall("partsList/SL__arrayElement")
-        if o.get("class")=="stdBool" and (name=="IG" or (offline and (name in PANEL_BUTTONS or name in REQUESTS))):
+        valve_button=name in REQUESTS or name in CLOSE_REQUESTS
+        if v2 and name==REQUESTS[1]:
+            flags=o.find("objFlags")
+            if flags is None:
+                flags=ET.Element("objFlags")
+                o.insert(0,flags)
+            # The native Switch Until Released mechanical action emits both Value Change edges.
+            flags.text=str((int(flags.text or 0)&~0x70000)|0x10000)
+        if o.get("class")=="stdBool" and (name=="IG" or (offline and (name in PANEL_BUTTONS or valve_button))):
             released,pressed=("00596063","0013A452") if name=="IG" else PANEL_BUTTONS.get(name,("00586067","004A7895"))
             for part in parts:
+                if v2 and valve_button and part.findtext("partID")=="16":
+                    part.find("objFlags").text=str(int(part.findtext("objFlags")) | 8)
                 if part.findtext("partID") in ("21","86"):
                     for index,state in enumerate(part.findall("table/SL__arrayElement")):
                         color=pressed if index%2 else released
@@ -319,6 +414,9 @@ def layout(c,offline=False):
                 code=p.findtext("partID")
                 if code=="11":
                     p.find("bounds").text=str((18,4,h-4,w-4))
+                    if (v2 or not offline) and name in ("Operator guidance","Last 5 faults","Active interlocks","Latched faults","Hornet diagnostics"):
+                        text_mode=p.find("textRec/mode")
+                        text_mode.text=str(int(text_mode.text) | 0x1000)  # Vertical scrollbar.
                 if code=="9":p.find("bounds").text=str((15,0,h,w))
                 if code=="16":
                     p.find("bounds").text=str((0,0,15,w))
@@ -344,7 +442,21 @@ def layout(c,offline=False):
         ET.SubElement(rec,"bgColor").text=col
         if behind: c.pane_z.append(lab)
         else: c.pane_z.insert(0,lab)
-    if offline:
+    if v2:
+        strip("MAIZE     /     OFFLINE SIMULATION V2",7,18,829,"00CADDE9",26)
+        strip("Maintenance Let-up. Tap OPEN to open the valve. Hold OPEN 5 s for guarded vent.",37,18,829,"00ECF0F2")
+        strip("VALVE COMMANDS",60,18,829,"00CADDE9")
+        strip("Roughing and Let-up lamps show commands. Turbo and Cryo lamps show gate position.",91,29,807,"00ECF0F2")
+        titles=("Roughing", "Let-up / Vent", "Turbo gate", "Cryo gate")
+        for name,title,opening,closing,x in zip(VALVES,titles,REQUESTS,CLOSE_REQUESTS,(29,239,449,659)):
+            strip(title,116,x,177,"00D5E2EA",20)
+            strip("OPEN",140,x+10,60,"00ECF0F2",19)
+            strip("CLOSE",140,x+94,62,"00ECF0F2",19)
+            place(opening,x+9,140,0,0)
+            place(closing,x+94,140,0,0)
+            place(name,x+17,180,0,0)
+        strip("RACK CONTROLS",235,18,829,"00CADDE9")
+    elif offline:
         strip("MAIZE     /     OFFLINE SIMULATION",7,18,829,"00CADDE9",26)
         strip("MAINTAINED VALVE REQUESTS",60,18,829,"00CADDE9")
         strip("Roughing and Let-up lamps show output commands",91,29,387,"00ECF0F2")
@@ -362,21 +474,33 @@ def layout(c,offline=False):
         strip("Roughing and Let-up lamps show output commands",190,48,490,"00E4E3DB")
         strip("OPEN   Red        CLOSED   Green        UNKNOWN   Grey",224,48,405,"00E4E3DB")
     fields=[
-        ("Controller link",18,302,395,39),("Operating state",430,302,255,39),
-        ("CG pressure",18,352,220,40),("IG pressure",252,352,160,40),("IG",431,352,0,0),
-        ("Filament status",495,352,352,40),("Opening outputs",18,402,829,39),
-        ("Active interlocks",18,452,435,165),("Latched faults",470,452,377,165),
+        ("Controller link",18,302,348,39),("Operating state",383,302,336,39),
+        ("CG pressure",18,350,220,40),("IG pressure",252,350,160,40),("IG",431,350,0,0),
+        ("Filament status",495,350,352,40),("Opening outputs",18,398,829,39),
+        ("Operator guidance",18,446,435,55),("Hornet diagnostics",470,446,377,55),
+        ("Active interlocks",18,509,435,135),("Latched faults",470,509,377,135),
         ("End session",744,302,0,0)]
     if offline:
-        fields=[
-            ("Mode",18,268,156,0),("Arm / Reset",194,268,0,0),
-            ("Pumpdown",320,268,0,0),("Vent Start",439,268,0,0),
-            ("Close / Stop",570,268,0,0),("End session",742,268,0,0),
-            ("Test condition",18,326,250,0),("Operating state",287,326,560,40),
+        if v2:
+            fields=[("Arm / Reset",18,268,0,0),("Pumpdown",218,268,0,0),
+                    ("Close / Stop",418,268,0,0),("Clock (EST)",580,268,146,40),("End session",742,268,0,0)]
+        else:
+            fields=[("Mode",18,268,156,0),("Arm / Reset",194,268,0,0),
+                    ("Pumpdown",320,268,0,0),("Vent Start",439,268,0,0),
+                    ("Close / Stop",570,268,0,0),("End session",742,268,0,0)]
+        fields.extend([
+            ("Test condition",18,326,238 if v2 else 250,0),
             ("CG pressure",18,376,220,40),("IG pressure",252,376,160,40),("IG",431,376,0,0),
-            ("Filament status",495,376,232,40),("IG On / Off",758,376,0,0),
-            ("Model status",18,426,280,40),("Opening outputs",314,426,533,40),
-            ("Active interlocks",18,482,435,150),("Latched faults",470,482,377,150)]
+            ("Filament status",495,376,232,40),("IG On / Off",758,376,0,0)])
+        if v2:
+            fields.extend([("Rack selector",275,326,145,0),("Operating state",440,322,407,40),
+                           ("Rack mode",18,426,338,39),("Hornet diagnostics",372,426,475,39),
+                           ("Operator guidance",18,472,338,73),("Opening outputs",372,472,475,55),
+                           ("Active interlocks",18,551,338,46),("Latched faults",18,603,338,48),
+                           ("Last 5 faults",372,533,475,118)])
+        else:
+            fields.extend([("Operating state",287,326,560,40),("Model status",18,426,280,40),("Opening outputs",314,426,533,40),
+                           ("Active interlocks",18,482,435,150),("Latched faults",470,482,377,150)])
     for name,x,y,w,h in fields:
         place(name,x,y,w,h)
     c.fp.find("pBounds").text="(46, 0, 735, 895)"
@@ -391,7 +515,10 @@ def layout(c,offline=False):
             part.find("bgColor").text="00ECF0F2" if offline else "00DFDFD8"
 
 if __name__=="__main__":
-    if sys.argv[1:]==["--offline"]:
+    if sys.argv[1:]==["--offline-v2"]:
+        messages(v2=True)
+        panel(offline=True,v2=True)
+    elif sys.argv[1:]==["--offline"]:
         lamp(offline=True)
         panel(offline=True)
     else:
